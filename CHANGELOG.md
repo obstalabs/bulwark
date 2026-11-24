@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The Linux inherited-descriptor test checks the direct-read denial text, and the macOS guide explains why the engine waiver is for development only.
 <!-- WO-291@v3: record the internal compiler ahead of its launch integration. -->
 - Added an internal read-floor profile compiler for the upcoming macOS hardened mode.
+<!-- WO-292@v1: record the internal install path ahead of the CLI flag. -->
+- Added an internal macOS launcher that installs the read floor before the agent runs and
+  does not start the agent unless the floor is confirmed; not yet reachable from the CLI.
 <!-- WO-294@v1: record the pull-request check for published sections. -->
 - CI refuses a pull request that adds lines to an already-released changelog section.
 <!-- WO-295: record that required Rust checks and release builds use a fixed compiler. -->

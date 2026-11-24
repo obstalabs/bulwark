@@ -22,6 +22,8 @@ use crate::allowlist::AllowList;
 use crate::consent::{ConsentRequest, Source, Verdict};
 use crate::protect::{InodeKey, ProtectedSet};
 use crate::receipt::{Decision, Receipt, ReceiptLog};
+// WO-292@v1: the read floor installed through the stopped-child sequence.
+use crate::sandbox_floor::FloorLaunch;
 
 // WO-23@v1: the operator can point the CLI at a specific signed edge binary.
 // WO-163@v2: when set, this override wins over auto-discovery.
@@ -168,16 +170,44 @@ unsafe fn drop_to(creds: WorkerCreds) -> std::result::Result<(), i32> {
 // WO-23@v1: supervise the agent behind an armed Endpoint Security edge.
 // WO-224@v1: provide the stopped child with its prepared worker environment.
 // WO-224: keep the Endpoint Security edge's own environment separate from the worker's.
+// WO-292@v1: the CLI has no floor yet (WO-293); this surface stays the Linux gate's.
 pub fn run(
+    mode: GateMode,
+    consent: Option<Box<dyn ConsentDecider + Send>>,
+    consent_timeout: Duration,
+    mark_paths: &[PathBuf],
+    receipts: Option<&Path>,
+    command: &[String],
+    // WO-224@v1: carry the environment with the credentials through stopped spawn.
+    // WO-224: keep the child's exec storage owned for the duration of the launch.
+    worker: Option<crate::Worker>,
+) -> Result<RunOutcome> {
+    run_with_floor(
+        mode,
+        consent,
+        consent_timeout,
+        mark_paths,
+        receipts,
+        command,
+        worker,
+        None,
+    )
+}
+
+// WO-292@v1: the gated run with an optional read floor. `floor` is a compiled profile;
+// it is installed after the uid drop and after the ES edge is ready, so the edge
+// supervises the trampoline from its first instruction, and any install failure ends
+// the run before the agent executes anything.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with_floor(
     mode: GateMode,
     mut consent: Option<Box<dyn ConsentDecider + Send>>,
     _consent_timeout: Duration,
     _mark_paths: &[PathBuf],
     receipts: Option<&Path>,
     command: &[String],
-    // WO-224@v1: carry the environment with the credentials through stopped spawn.
-    // WO-224: keep the child's exec storage owned for the duration of the launch.
     worker: Option<crate::Worker>,
+    floor: Option<String>,
 ) -> Result<RunOutcome> {
     if command.is_empty() {
         bail!("no command given");
@@ -236,9 +266,17 @@ pub fn run(
     );
 
     let temp = GateTemp::new()?;
+    // WO-292@v1: validate the profile and build the pipes before fork.
+    let mut floor = floor
+        .map(|profile| FloorLaunch::prepare(profile, command))
+        .transpose()?;
     // WO-224@v1: hand the prebuilt environment to the child before it stops.
     // WO-224: keep environment lookups and allocation in the parent.
-    let child = spawn_stopped(command, worker.as_ref())?;
+    let child = spawn_stopped(command, worker.as_ref(), floor.as_ref())?;
+    // WO-292@v1: drop the launcher's copies of the child ends, or EOF never arrives.
+    if let Some(floor) = floor.as_mut() {
+        floor.close_child_ends();
+    }
     let child_pid = child.pid;
     wait_until_stopped(child_pid).with_context(|| {
         let _ = kill_pid(child_pid, libc::SIGKILL);
@@ -275,6 +313,15 @@ pub fn run(
         ),
     }
     kill_pid(child_pid, libc::SIGCONT).context("resume supervised child")?;
+    // WO-292@v1: the agent runs only after the trampoline confirms the floor; on any
+    // failure install() has reaped the child, so stop the edge and end the run.
+    if let Some(floor) = floor.as_mut() {
+        if let Err(failure) = floor.install(child_pid) {
+            terminate_edge(&mut edge_child)?;
+            bail!("{failure}");
+        }
+        eprintln!("[bulwark] macOS read floor installed for pid {child_pid}");
+    }
     // WO-127@v4: the receipt log is where an abnormal edge death is recorded.
     let code = supervise(child_pid, &mut edge_child, receipts)?;
     terminate_edge(&mut edge_child)?;
@@ -588,7 +635,12 @@ fn last_fd_to_close(soft_limit: libc::rlim_t) -> libc::c_int {
 // WO-224: preserve stopped launch ordering and leave the parent environment intact.
 // WO-273@v1: close inherited descriptors when the resumed child is ready to exec.
 // WO-273: keep the descriptor cleanup confined to the agent child.
-fn spawn_stopped(command: &[String], worker: Option<&crate::Worker>) -> Result<StoppedChild> {
+// WO-292@v1: with a floor, the resumed child execs the trampoline instead of the agent.
+fn spawn_stopped(
+    command: &[String],
+    worker: Option<&crate::Worker>,
+    floor: Option<&FloorLaunch>,
+) -> Result<StoppedChild> {
     let prog = CString::new(command[0].as_bytes())?;
     let argv: Vec<CString> = command
         .iter()
@@ -596,6 +648,14 @@ fn spawn_stopped(command: &[String], worker: Option<&crate::Worker>) -> Result<S
         .collect::<std::result::Result<_, _>>()?;
     let mut argv_ptr: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     argv_ptr.push(std::ptr::null());
+    // WO-292@v1: pick the exec image and the first descriptor to close before fork.
+    let (exec_prog, exec_argv, first_close) = match floor {
+        Some(floor) => {
+            let (prog, argv) = floor.exec_target();
+            (prog, argv, crate::sandbox_floor::FIRST_UNRESERVED_FD)
+        }
+        None => (prog.as_c_str(), &argv_ptr[..], 3),
+    };
 
     // WO-273@v1: snapshot the descriptor limit before forking the stopped child.
     // WO-273: prepare the close loop bound while still in the parent.
@@ -631,18 +691,53 @@ fn spawn_stopped(command: &[String], worker: Option<&crate::Worker>) -> Result<S
                     libc::_exit(126);
                 }
             }
+            // WO-292@v1: put the floor pipes on the trampoline's fixed descriptors (dup2 only).
+            if let Some(floor) = floor {
+                if !floor.wire_child_fds() {
+                    libc::_exit(crate::sandbox_floor::CHILD_EXIT_FD_WIRING);
+                }
+            }
             // WO-273@v1: close the descriptors above stderr just before exec.
             // WO-273: sweep the descriptor numbers using only close after fork.
-            for fd in 3..=last_fd {
+            // WO-292@v1: with a floor, keep the two descriptors the trampoline reads.
+            for fd in first_close..=last_fd {
                 libc::close(fd);
             }
             // WO-224@v1: apply the environment after the edge is ready and the UID has dropped.
             // WO-224: use the shared exec path for both platforms' worker environments.
-            crate::exec_worker(&prog, &argv_ptr, worker);
+            // WO-292@v1: the trampoline inherits the worker environment and passes it on.
+            crate::exec_worker(exec_prog, exec_argv, worker);
             libc::_exit(127);
         }
     }
     Ok(StoppedChild { pid })
+}
+
+// WO-292@v1: test-only: run the floor install through the same stopped-child sequence as
+// a gated run, without root, an ES edge or a uid drop, so the handshake is testable as
+// uid 501. Fault-injection builds only; release binaries do not contain it.
+#[cfg(feature = "fault-injection")]
+pub(crate) fn run_floor_ungated(profile: String, command: &[String]) -> Result<i32> {
+    let mut floor = FloorLaunch::prepare(profile, command)?;
+    let child = spawn_stopped(command, None, Some(&floor))?;
+    floor.close_child_ends();
+    let pid = child.pid;
+    wait_until_stopped(pid).with_context(|| {
+        let _ = kill_pid(pid, libc::SIGKILL);
+        format!("child {pid} did not enter stopped launch state")
+    })?;
+    kill_pid(pid, libc::SIGCONT).context("resume floored child")?;
+    floor.install(pid).map_err(|failure| anyhow!("{failure}"))?;
+    let (agent_pgid, own_pgid) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+    eprintln!(
+        "[bulwark] read floor installed: agent pid {pid} pgid {agent_pgid}; launcher pgid {own_pgid}"
+    );
+    loop {
+        if let Some(code) = try_wait(pid)? {
+            return Ok(code);
+        }
+        thread::sleep(EDGE_POLL_INTERVAL);
+    }
 }
 
 // WO-23@v1: enforce protected inode decisions through the macOS ES edge.
@@ -1023,7 +1118,8 @@ mod supervise_tests {
             "-c".to_string(),
             format!("echo ran > '{}'", ran.display()),
         ];
-        let child = spawn_stopped(&command, None).expect("spawn stopped child");
+        // WO-292@v1: no read floor in this edge-readiness check.
+        let child = spawn_stopped(&command, None, None).expect("spawn stopped child");
         wait_until_stopped(child.pid).expect("child stopped");
         let ready = dir.join("ready");
         let mut edge = Command::new("/bin/sh")

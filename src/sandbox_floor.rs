@@ -263,6 +263,632 @@ fn push_regex_literal(regex: &mut String, c: char, fold_case: bool) {
     }
 }
 
+// WO-292@v1: the macOS install path for the compiled profile.
+#[cfg(target_os = "macos")]
+pub(crate) use install::{floor_exec_main, FloorLaunch, FIRST_UNRESERVED_FD, FLOOR_EXEC_ARG};
+// WO-292@v1: exit status the stopped child uses when it cannot install the floor descriptors.
+#[cfg(target_os = "macos")]
+pub(crate) use install::CHILD_EXIT_FD_WIRING;
+
+// WO-292@v1: apply the profile in a fresh single-threaded process, never in the forked
+// child of the multi-threaded launcher: sandbox_init compiles the profile with malloc and
+// locks. A CLOEXEC status pipe tells the launcher whether the profile was applied, the
+// trampoline refused, or the kernel killed it while applying (a future macOS may kill a
+// process on sandbox_init instead of returning an error).
+#[cfg(target_os = "macos")]
+mod install {
+    use std::ffi::{CStr, CString};
+    use std::fmt;
+    use std::fs::File;
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result};
+
+    // WO-292@v1: argv[1] that selects the trampoline in main, outside the clap surface.
+    pub(crate) const FLOOR_EXEC_ARG: &str = "__floor-exec";
+    // WO-292@v1: fixed descriptor numbers in the trampoline, so its argv carries none.
+    const PROFILE_FD: RawFd = 3;
+    // WO-292@v1: the status pipe's write end in the trampoline.
+    const STATUS_FD: RawFd = 4;
+    // WO-292@v1: launcher pipe ends sit at or above this number, so dup2 onto the fixed
+    // slots never overwrites one of them, and the child's close loop starts here.
+    pub(crate) const FIRST_UNRESERVED_FD: RawFd = 5;
+    // WO-292@v1: written once, after sandbox_init succeeded and before the agent execs.
+    const STATUS_READY: u8 = b'R';
+    // WO-292@v1: prefixes the reason the trampoline sends when it refuses to apply.
+    const STATUS_REFUSED: u8 = b'E';
+    // WO-292@v1: bound the memory a profile read from an inherited pipe can take.
+    const MAX_PROFILE_BYTES: usize = 1 << 20;
+    // WO-292@v1: bound a refusal reason so a misbehaving child cannot grow the launcher.
+    const MAX_REASON_BYTES: usize = 4096;
+    // WO-292@v1: time from the child's resume to the ready byte before the launcher kills it.
+    const FLOOR_APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+    // WO-292@v1: how long a child that closed its status pipe gets to exit before a kill.
+    const REAP_GRACE: Duration = Duration::from_secs(2);
+    // WO-292@v1: poll interval while waiting for that exit.
+    const REAP_POLL: Duration = Duration::from_millis(10);
+    // WO-292@v1: exit status of a trampoline that refused to apply the floor.
+    const TRAMPOLINE_EXIT_REFUSED: i32 = 125;
+    // WO-292@v1: exit status of the stopped child when it cannot dup2 the floor descriptors.
+    pub(crate) const CHILD_EXIT_FD_WIRING: i32 = 124;
+    // WO-292@v1: the stopped child's existing exit statuses (gate_macos.rs spawn_stopped).
+    const CHILD_EXIT_DROP_FAILED: i32 = 126;
+    // WO-292@v1: the stopped child could not exec the trampoline.
+    const CHILD_EXIT_EXEC_FAILED: i32 = 127;
+
+    extern "C" {
+        // WO-292@v1: libSystem's Seatbelt entry point; flags 0 selects an SBPL profile string.
+        fn sandbox_init(
+            profile: *const libc::c_char,
+            flags: u64,
+            errorbuf: *mut *mut libc::c_char,
+        ) -> libc::c_int;
+        // WO-292@v1: release the error string sandbox_init allocates on failure.
+        fn sandbox_free_error(errorbuf: *mut libc::c_char);
+    }
+
+    // WO-292@v1: the failure classes the launcher reports; each aborts before the agent runs.
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum FloorFailure {
+        // WO-292@v1: sandbox_init or a step before it refused, with the reason.
+        ApplyError(String),
+        // WO-292@v1: the trampoline died by this signal before confirming the floor.
+        KillOnApply(i32),
+        // WO-292@v1: no confirmation in time; the trampoline was killed.
+        Timeout(Duration),
+        // WO-292@v1: the launcher could not observe the handshake; the child was killed.
+        Launcher(String),
+    }
+
+    // WO-292@v1: name the failure class first so the operator and tests can tell them apart.
+    impl fmt::Display for FloorFailure {
+        // WO-292@v1: every class states that the agent did not run.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                FloorFailure::ApplyError(reason) => {
+                    write!(
+                        f,
+                        "read floor apply error: {reason}; the agent was not started"
+                    )
+                }
+                FloorFailure::KillOnApply(signal) => write!(
+                    f,
+                    "read floor kill-on-apply: the trampoline was killed by signal {signal} \
+                     while applying the profile; the agent was not started"
+                ),
+                FloorFailure::Timeout(limit) => write!(
+                    f,
+                    "read floor timeout: no confirmation within {} ms; the trampoline was \
+                     killed and the agent was not started",
+                    limit.as_millis()
+                ),
+                FloorFailure::Launcher(reason) => {
+                    write!(
+                        f,
+                        "read floor launcher error: {reason}; the child was killed"
+                    )
+                }
+            }
+        }
+    }
+
+    // WO-292@v1: keep the failure in anyhow chains at the call sites.
+    impl std::error::Error for FloorFailure {}
+
+    // WO-292@v1: everything the launcher needs, built before fork so the child only dup2s,
+    // closes and execs.
+    pub(crate) struct FloorLaunch {
+        // WO-292@v1: the validated profile, sent to the trampoline after the child resumes.
+        profile: Vec<u8>,
+        // WO-292@v1: launcher end of the profile pipe; closing it gives the trampoline EOF.
+        profile_tx: Option<File>,
+        // WO-292@v1: launcher end of the status pipe.
+        status_rx: File,
+        // WO-292@v1: child ends, closed in the launcher right after fork.
+        child_profile_rx: Option<OwnedFd>,
+        // WO-292@v1: the launcher's copy must close, or EOF never arrives.
+        child_status_tx: Option<OwnedFd>,
+        // WO-292@v1: the trampoline image: this bulwark binary.
+        prog: CString,
+        // WO-292@v1: owns the strings argv_ptr points into.
+        _argv: Vec<CString>,
+        // WO-292@v1: null-terminated trampoline argv: exe, FLOOR_EXEC_ARG, "--", command.
+        argv_ptr: Vec<*const libc::c_char>,
+        // WO-292@v1: deadline for the ready byte.
+        timeout: Duration,
+    }
+
+    // WO-292@v1: the launcher side of the handshake.
+    impl FloorLaunch {
+        // WO-292@v1: validate the profile and build the pipes and trampoline argv in the
+        // parent, before fork.
+        pub(crate) fn prepare(profile: String, command: &[String]) -> Result<Self> {
+            anyhow::ensure!(!command.is_empty(), "read floor: no command given");
+            anyhow::ensure!(
+                !profile.is_empty() && profile.len() <= MAX_PROFILE_BYTES,
+                "read floor profile must be 1 to {MAX_PROFILE_BYTES} bytes (got {})",
+                profile.len()
+            );
+            anyhow::ensure!(
+                !profile.as_bytes().contains(&0),
+                "read floor profile contains a NUL byte"
+            );
+            // WO-292@v1: a root launch already refused a user-writable engine path (WO-258),
+            // so the trampoline is the same checked binary.
+            let exe = std::env::current_exe()
+                .and_then(|path| path.canonicalize())
+                .context("resolve the bulwark executable for the read floor trampoline")?;
+            let prog = CString::new(exe.as_os_str().as_bytes())
+                .context("bulwark executable path contains a NUL byte")?;
+            let mut argv = vec![
+                prog.clone(),
+                CString::new(FLOOR_EXEC_ARG)?,
+                CString::new("--")?,
+            ];
+            for arg in command {
+                argv.push(CString::new(arg.as_bytes()).context("command contains a NUL byte")?);
+            }
+            let mut argv_ptr: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+            argv_ptr.push(std::ptr::null());
+
+            let (child_profile_rx, profile_tx) = pipe_above_reserved().context("profile pipe")?;
+            let (status_rx, child_status_tx) = pipe_above_reserved().context("status pipe")?;
+            Ok(FloorLaunch {
+                profile: profile.into_bytes(),
+                profile_tx: Some(File::from(profile_tx)),
+                status_rx: File::from(status_rx),
+                child_profile_rx: Some(child_profile_rx),
+                child_status_tx: Some(child_status_tx),
+                prog,
+                _argv: argv,
+                argv_ptr,
+                timeout: apply_timeout(),
+            })
+        }
+
+        // WO-292@v1: what the stopped child execs instead of the agent.
+        pub(crate) fn exec_target(&self) -> (&CStr, &[*const libc::c_char]) {
+            (self.prog.as_c_str(), &self.argv_ptr)
+        }
+
+        /// Place the child pipe ends on the trampoline's fixed descriptors.
+        ///
+        /// # Safety
+        /// Call only in the forked child before exec: it uses dup2 alone.
+        // WO-292@v1: dup2 clears close-on-exec on the target, so both ends reach the trampoline.
+        pub(crate) unsafe fn wire_child_fds(&self) -> bool {
+            let (Some(profile_rx), Some(status_tx)) =
+                (&self.child_profile_rx, &self.child_status_tx)
+            else {
+                return false;
+            };
+            libc::dup2(profile_rx.as_raw_fd(), PROFILE_FD) == PROFILE_FD
+                && libc::dup2(status_tx.as_raw_fd(), STATUS_FD) == STATUS_FD
+        }
+
+        // WO-292@v1: call in the launcher right after fork; a kept write end would hide EOF.
+        pub(crate) fn close_child_ends(&mut self) {
+            self.child_profile_rx = None;
+            self.child_status_tx = None;
+        }
+
+        // WO-292@v1: send the profile and wait for the trampoline's verdict. On any failure
+        // the child is killed if needed and reaped before this returns.
+        pub(crate) fn install(
+            &mut self,
+            pid: libc::pid_t,
+        ) -> std::result::Result<(), FloorFailure> {
+            self.close_child_ends();
+            let profile = std::mem::take(&mut self.profile);
+            let tx = self.profile_tx.take();
+            // WO-292@v1: a writer thread keeps a profile larger than the pipe buffer from
+            // blocking the deadline; a killed reader turns its write into EPIPE.
+            let writer = std::thread::spawn(move || {
+                if let Some(mut tx) = tx {
+                    let _ = tx.write_all(&profile);
+                }
+            });
+            let outcome = self.await_status(pid);
+            let _ = writer.join();
+            outcome
+        }
+
+        // WO-292@v1: read the first status byte and classify the outcome.
+        fn await_status(&mut self, pid: libc::pid_t) -> std::result::Result<(), FloorFailure> {
+            let deadline = Instant::now() + self.timeout;
+            let mut first = [0u8; 1];
+            match read_by(&mut self.status_rx, &mut first, deadline) {
+                Ok(1) if first[0] == STATUS_READY => Ok(()),
+                Ok(1) if first[0] == STATUS_REFUSED => {
+                    let reason = read_reason(&mut self.status_rx, deadline);
+                    reap_or_kill(pid);
+                    Err(FloorFailure::ApplyError(reason))
+                }
+                Ok(1) => {
+                    kill_and_reap(pid);
+                    Err(FloorFailure::Launcher(format!(
+                        "unexpected status byte {:#04x}",
+                        first[0]
+                    )))
+                }
+                Ok(_) => match reap_or_kill(pid) {
+                    Some(status) => Err(classify_wait_status(status)),
+                    None => Err(FloorFailure::Launcher(
+                        "the trampoline closed its status pipe but did not exit".into(),
+                    )),
+                },
+                Err(ReadError::Timeout) => {
+                    kill_and_reap(pid);
+                    Err(FloorFailure::Timeout(self.timeout))
+                }
+                Err(ReadError::Io(err)) => {
+                    kill_and_reap(pid);
+                    Err(FloorFailure::Launcher(format!(
+                        "read the floor status: {err}"
+                    )))
+                }
+            }
+        }
+    }
+
+    // WO-292@v1: tests shorten the deadline to exercise the timeout path.
+    fn apply_timeout() -> Duration {
+        #[cfg(feature = "fault-injection")]
+        if let Some(ms) = std::env::var("BULWARK_TEST_FLOOR_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+        FLOOR_APPLY_TIMEOUT
+    }
+
+    // WO-292@v1: both ends close-on-exec and at or above FIRST_UNRESERVED_FD, so neither leaks
+    // into another child and dup2 onto 3 and 4 cannot clobber one.
+    fn pipe_above_reserved() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // WO-292@v1: own the originals at once so every early return closes them.
+        let originals = unsafe { [OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])] };
+        let mut moved = Vec::with_capacity(2);
+        for fd in &originals {
+            let new =
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, FIRST_UNRESERVED_FD) };
+            if new < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            moved.push(unsafe { OwnedFd::from_raw_fd(new) });
+        }
+        let write = moved.pop().expect("two descriptors");
+        let read = moved.pop().expect("two descriptors");
+        Ok((read, write))
+    }
+
+    // WO-292@v1: a deadline-bounded read result.
+    enum ReadError {
+        // WO-292@v1: the deadline passed first.
+        Timeout,
+        // WO-292@v1: poll or read failed.
+        Io(io::Error),
+    }
+
+    // WO-292@v1: poll before each read so a silent child cannot hold the launcher.
+    fn read_by(
+        file: &mut File,
+        buf: &mut [u8],
+        deadline: Instant,
+    ) -> std::result::Result<usize, ReadError> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ReadError::Timeout);
+            }
+            let mut pfd = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = left.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ReadError::Io(err));
+            }
+            if ready == 0 {
+                continue;
+            }
+            match file.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ReadError::Io(err)),
+            }
+        }
+    }
+
+    // WO-292@v1: the refusal text after the prefix byte, bounded by size and deadline.
+    fn read_reason(file: &mut File, deadline: Instant) -> String {
+        let mut reason = Vec::new();
+        let mut chunk = [0u8; 512];
+        while reason.len() < MAX_REASON_BYTES {
+            match read_by(file, &mut chunk, deadline) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => reason.extend_from_slice(&chunk[..n]),
+            }
+        }
+        reason.truncate(MAX_REASON_BYTES);
+        let text = String::from_utf8_lossy(&reason).trim().to_string();
+        if text.is_empty() {
+            "the trampoline refused without a reason".into()
+        } else {
+            text
+        }
+    }
+
+    // WO-292@v1: collect a child that is exiting on its own; kill it if it does not.
+    // Returns the wait status only when the child exited without the launcher's kill.
+    fn reap_or_kill(pid: libc::pid_t) -> Option<libc::c_int> {
+        let deadline = Instant::now() + REAP_GRACE;
+        loop {
+            let mut status: libc::c_int = 0;
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                return Some(status);
+            }
+            if r < 0 || Instant::now() >= deadline {
+                kill_and_reap(pid);
+                return None;
+            }
+            std::thread::sleep(REAP_POLL);
+        }
+    }
+
+    // WO-292@v1: no floored child outlives a failed install.
+    fn kill_and_reap(pid: libc::pid_t) {
+        let mut status: libc::c_int = 0;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+
+    // WO-292@v1: EOF without the ready byte: a signal is kill-on-apply, an exit is an apply
+    // error whose reason is the exit status.
+    pub(super) fn classify_wait_status(status: libc::c_int) -> FloorFailure {
+        if libc::WIFSIGNALED(status) {
+            return FloorFailure::KillOnApply(libc::WTERMSIG(status));
+        }
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        };
+        FloorFailure::ApplyError(match code {
+            TRAMPOLINE_EXIT_REFUSED => "the trampoline refused without a reason".into(),
+            CHILD_EXIT_FD_WIRING => "the child could not install the floor descriptors".into(),
+            CHILD_EXIT_DROP_FAILED => "the child could not drop to the worker uid".into(),
+            CHILD_EXIT_EXEC_FAILED => "the child could not exec the trampoline".into(),
+            code => format!("the trampoline exited with status {code} before confirming the floor"),
+        })
+    }
+
+    // WO-292@v1: the trampoline entry point, dispatched first in main: a fresh, single-threaded
+    // image of this binary that applies the profile to itself and then becomes the agent.
+    pub(crate) fn floor_exec_main(args: Vec<String>) -> ! {
+        // WO-292@v1: neither descriptor may reach the agent; failing to mark them refuses.
+        if !(set_cloexec(STATUS_FD) && set_cloexec(PROFILE_FD)) {
+            eprintln!(
+                "bulwark: {FLOOR_EXEC_ARG} is an internal entry point and was started \
+                 without its descriptors"
+            );
+            std::process::exit(TRAMPOLINE_EXIT_REFUSED);
+        }
+        let mut status = unsafe { File::from_raw_fd(STATUS_FD) };
+        let argv = match apply_floor(&args) {
+            Ok(argv) => argv,
+            Err(reason) => {
+                let mut message = vec![STATUS_REFUSED];
+                message.extend_from_slice(reason.as_bytes());
+                message.truncate(1 + MAX_REASON_BYTES);
+                let _ = status.write_all(&message);
+                std::process::exit(TRAMPOLINE_EXIT_REFUSED);
+            }
+        };
+        // WO-292@v1: no confirmation reached the launcher, so the agent must not run.
+        if status.write_all(&[STATUS_READY]).is_err() {
+            std::process::exit(TRAMPOLINE_EXIT_REFUSED);
+        }
+        // WO-292@v1: the status descriptor stays open until exec closes it (close-on-exec).
+        let mut argv_ptr: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+        argv_ptr.push(std::ptr::null());
+        unsafe { libc::execvp(argv[0].as_ptr(), argv_ptr.as_ptr()) };
+        let err = io::Error::last_os_error();
+        eprintln!(
+            "bulwark: exec {}: {err}",
+            args.get(1).map_or("", String::as_str)
+        );
+        drop(status);
+        std::process::exit(CHILD_EXIT_EXEC_FAILED);
+    }
+
+    // WO-292@v1: mark an inherited descriptor close-on-exec; false if it is not open.
+    fn set_cloexec(fd: RawFd) -> bool {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0
+        }
+    }
+
+    // WO-292@v1: read the profile, enter a new process group, apply the profile. Returns the
+    // agent argv; any Err is reported to the launcher and the agent never runs.
+    fn apply_floor(args: &[String]) -> std::result::Result<Vec<CString>, String> {
+        let command = match args.split_first() {
+            Some((separator, command)) if separator == "--" && !command.is_empty() => command,
+            _ => return Err(format!("{FLOOR_EXEC_ARG} expects `-- <command>`")),
+        };
+        let argv = command
+            .iter()
+            .map(|arg| CString::new(arg.as_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "a command argument contains a NUL byte".to_string())?;
+        let profile = read_profile()?;
+        // WO-292@v1: the agent leads its own process group, apart from the launcher's.
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            return Err(format!("setpgid: {}", io::Error::last_os_error()));
+        }
+        #[cfg(feature = "fault-injection")]
+        fault_on_apply();
+        apply_profile(&profile)?;
+        Ok(argv)
+    }
+
+    // WO-292@v1: the whole profile, up to EOF, from the inherited pipe.
+    fn read_profile() -> std::result::Result<CString, String> {
+        let file = unsafe { File::from_raw_fd(PROFILE_FD) };
+        let mut profile = Vec::new();
+        file.take(MAX_PROFILE_BYTES as u64 + 1)
+            .read_to_end(&mut profile)
+            .map_err(|err| format!("read the profile: {err}"))?;
+        if profile.is_empty() {
+            return Err("the launcher sent an empty profile".into());
+        }
+        if profile.len() > MAX_PROFILE_BYTES {
+            return Err(format!(
+                "the profile is larger than {MAX_PROFILE_BYTES} bytes"
+            ));
+        }
+        CString::new(profile).map_err(|_| "the profile contains a NUL byte".into())
+    }
+
+    // WO-292@v1: apply the profile to this process; an error leaves it unsandboxed and the
+    // caller refuses to exec the agent.
+    fn apply_profile(profile: &CStr) -> std::result::Result<(), String> {
+        let mut error: *mut libc::c_char = std::ptr::null_mut();
+        let rc = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
+        if rc == 0 {
+            return Ok(());
+        }
+        if error.is_null() {
+            return Err(format!("sandbox_init returned {rc}"));
+        }
+        // WO-292@v1: keep the first line; libsandbox prints the full text and backtrace itself.
+        let detail = unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("no detail")
+            .to_string();
+        unsafe { sandbox_free_error(error) };
+        Err(format!("sandbox_init: {detail}"))
+    }
+
+    // WO-292@v1: test-only faults at the point where sandbox_init runs.
+    #[cfg(feature = "fault-injection")]
+    fn fault_on_apply() {
+        // WO-292@v1: simulate a kernel that kills the process on apply.
+        if std::env::var_os("BULWARK_TEST_FLOOR_KILL_ON_APPLY").is_some() {
+            unsafe { libc::raise(libc::SIGKILL) };
+        }
+        // WO-292@v1: simulate an apply that never returns.
+        if std::env::var_os("BULWARK_TEST_FLOOR_STALL_ON_APPLY").is_some() {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
+
+    // WO-292@v1: launcher-side checks that need no child process.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // WO-292@v1: a signal before the ready byte is kill-on-apply; exits keep their reason.
+        #[test]
+        fn wait_status_classifies_signal_and_exit() {
+            // macOS encodes a signal death as the signal number and an exit as code << 8.
+            assert_eq!(
+                classify_wait_status(libc::SIGKILL),
+                FloorFailure::KillOnApply(libc::SIGKILL)
+            );
+            for (code, needle) in [
+                (TRAMPOLINE_EXIT_REFUSED, "refused without a reason"),
+                (CHILD_EXIT_FD_WIRING, "floor descriptors"),
+                (CHILD_EXIT_DROP_FAILED, "worker uid"),
+                (CHILD_EXIT_EXEC_FAILED, "exec the trampoline"),
+                (3, "status 3"),
+            ] {
+                match classify_wait_status(code << 8) {
+                    FloorFailure::ApplyError(reason) => {
+                        assert!(reason.contains(needle), "{reason}")
+                    }
+                    other => panic!("exit {code} classified as {other:?}"),
+                }
+            }
+        }
+
+        // WO-292@v1: each class is named in the message and says the agent did not run.
+        #[test]
+        fn failure_messages_name_the_class() {
+            for (failure, class) in [
+                (FloorFailure::ApplyError("x".into()), "apply error"),
+                (FloorFailure::KillOnApply(9), "kill-on-apply"),
+                (FloorFailure::Timeout(Duration::from_millis(5)), "timeout"),
+            ] {
+                let text = failure.to_string();
+                assert!(
+                    text.contains(class) && text.contains("agent was not started"),
+                    "{text}"
+                );
+            }
+        }
+
+        // WO-292@v1: the parent refuses a profile it cannot hand over intact.
+        #[test]
+        fn prepare_refuses_unusable_input() {
+            let command = vec!["/bin/true".to_string()];
+            for (profile, command) in [
+                (String::new(), command.clone()),
+                ("(version 1)\0".to_string(), command.clone()),
+                ("x".repeat(MAX_PROFILE_BYTES + 1), command),
+                ("(version 1)".to_string(), Vec::new()),
+            ] {
+                assert!(FloorLaunch::prepare(profile, &command).is_err());
+            }
+        }
+
+        // WO-292@v1: the pipe ends a child inherits sit above the trampoline's fixed slots.
+        #[test]
+        fn prepared_pipes_sit_above_the_reserved_descriptors() {
+            let launch =
+                FloorLaunch::prepare("(version 1)".into(), &["/bin/true".to_string()]).unwrap();
+            for fd in [
+                launch.profile_tx.as_ref().unwrap().as_raw_fd(),
+                launch.status_rx.as_raw_fd(),
+                launch.child_profile_rx.as_ref().unwrap().as_raw_fd(),
+                launch.child_status_tx.as_ref().unwrap().as_raw_fd(),
+            ] {
+                assert!(fd >= FIRST_UNRESERVED_FD, "fd {fd}");
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert!(
+                    flags & libc::FD_CLOEXEC != 0,
+                    "fd {fd} is not close-on-exec"
+                );
+            }
+            let (_, argv) = launch.exec_target();
+            assert_eq!(argv.len(), 5);
+            assert!(argv[4].is_null());
+        }
+    }
+}
+
 // WO-291@v3: exercise profile generation without depending on the host filesystem.
 #[cfg(test)]
 mod tests {
