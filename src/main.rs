@@ -782,6 +782,17 @@ fn main() -> Result<()> {
             let command = raw_args.collect::<Vec<_>>();
             return cmd_internal_memfd_exec(&command);
         }
+        // WO-292@v1: the read-floor trampoline runs here, before any other work, so the
+        // process that calls sandbox_init is a fresh single-threaded image.
+        #[cfg(target_os = "macos")]
+        if internal == sandbox_floor::FLOOR_EXEC_ARG {
+            sandbox_floor::floor_exec_main(raw_args.collect());
+        }
+        // WO-292@v1: test-only launcher for the floor handshake (fault-injection builds).
+        #[cfg(all(target_os = "macos", feature = "fault-injection"))]
+        if internal == "__floor-spawn" {
+            return cmd_internal_floor_spawn(raw_args.collect());
+        }
     }
 
     let cli = Cli::parse();
@@ -2910,6 +2921,38 @@ fn cmd_internal_memfd_exec(command: &[String]) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn cmd_internal_memfd_exec(_command: &[String]) -> Result<()> {
     anyhow::bail!("internal memfd loader is only supported on Linux")
+}
+
+// WO-292@v1: test-only: `__floor-spawn [--protect P]... [--raw-profile F] -- CMD...` installs
+// the read floor without a gate and exits with the agent's status. `--raw-profile` passes
+// an uncompiled profile so a test can make sandbox_init refuse.
+#[cfg(all(target_os = "macos", feature = "fault-injection"))]
+fn cmd_internal_floor_spawn(args: Vec<String>) -> Result<()> {
+    let mut protect = Vec::new();
+    let mut raw_profile = None;
+    let mut rest = args.into_iter();
+    let command: Vec<String> = loop {
+        match rest.next().as_deref() {
+            Some("--protect") => protect.push(PathBuf::from(
+                rest.next().context("--protect needs a path")?,
+            )),
+            Some("--raw-profile") => {
+                raw_profile = Some(PathBuf::from(
+                    rest.next().context("--raw-profile needs a file")?,
+                ))
+            }
+            Some("--") => break rest.collect(),
+            other => anyhow::bail!("__floor-spawn: unexpected argument {other:?}"),
+        }
+    };
+    let profile = match raw_profile {
+        Some(path) => {
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?
+        }
+        None => sandbox_floor::compile_floor_profile(&protect, &sandbox_floor::RealFs)?,
+    };
+    let code = gate::run_floor_ungated(profile, &command)?;
+    std::process::exit(code)
 }
 
 /// Hardened launch: apply the Landlock read floor for `allow_globs`, then exec
