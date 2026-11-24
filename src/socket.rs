@@ -257,6 +257,7 @@ fn lock_matches_path(lock_fd: RawFd, dirfd: RawFd) -> bool {
 
 /// Open and lock `<sock>.d/lock`, then prove the held fd still names that path.
 /// An unlink/rmdir race closes both stale fds and retries from directory setup.
+// WO-300@v1: that includes a stale inode still flocked by a pre-exec forked child.
 // WO-157@v1: prevent a delayed binder from acquiring an orphaned lock inode.
 fn prepare_socket_lock<F>(dir: &Path, requested: &Path, mut after_open: F) -> Result<PreparedLock>
 where
@@ -287,9 +288,19 @@ where
         // owns the node.
         if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
+            // WO-300@v1: EWOULDBLOCK on an inode teardown already unlinked is not a
+            // live run: a child forked (or still in posix_spawn) before teardown keeps
+            // the old holder's description and flock until it execs. Only a contended
+            // fd that still names the lock path proves another run owns it.
+            let stale = error.raw_os_error() == Some(libc::EWOULDBLOCK)
+                && !lock_matches_path(lock_fd, prepared.fd);
             unsafe {
                 libc::close(lock_fd);
                 libc::close(prepared.fd);
+            }
+            // WO-300@v1: retry from directory setup, like an uncontended stale inode.
+            if stale {
+                continue;
             }
             if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 anyhow::bail!(
@@ -1769,6 +1780,155 @@ mod tests {
             .join()
             .expect("second binder thread")
             .expect("second binder must retry on a fresh lock");
+        assert!(
+            node.exists(),
+            "the retried binder must publish its socket node"
+        );
+
+        let third = match SocketProvider::bind(&requested, i32::MAX, Duration::from_millis(1)) {
+            Ok(_) => panic!("only the retried provider may hold the socket path"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{third:#}").contains("another bulwark run is using consent socket"),
+            "the retried provider must exclusively hold the fresh lock: {third:#}"
+        );
+
+        drop(second);
+        assert!(
+            !socket_dir.exists(),
+            "the retried provider must remove its verified lock directory"
+        );
+    }
+
+    // WO-300@v1: release and reap the forked lock holder even when an assertion
+    // unwinds, so a failing run never leaves a blocked child behind.
+    struct HeldForkChild {
+        pid: libc::pid_t,
+        release_fd: RawFd,
+    }
+
+    // WO-300@v1: one byte ends the child's wait; reaping it drops its inherited
+    // open file descriptions (and with them the old provider's flock).
+    impl Drop for HeldForkChild {
+        // WO-300@v1: release then reap, so the inherited flock is gone before unwind ends.
+        fn drop(&mut self) {
+            let byte = 1u8;
+            // SAFETY: write/close our own pipe end; waitpid reaps our own child.
+            unsafe {
+                libc::write(
+                    self.release_fd,
+                    &byte as *const u8 as *const libc::c_void,
+                    1,
+                );
+                libc::close(self.release_fd);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    // WO-300@v1: a child forked while the first provider held its lock keeps that
+    // open file description, and its flock, until it execs or exits. That is what
+    // `bind_retries_when_teardown_unlinks_an_opened_lock` met under a loaded full
+    // suite (any concurrent test's spawn): EWOULDBLOCK on the unlinked old inode.
+    // Hold such a child deterministically across teardown; the binder must still
+    // retry onto the fresh lock rather than report another live run.
+    #[test]
+    fn bind_retries_when_a_forked_child_holds_the_unlinked_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::{Arc, Barrier};
+
+        let base = std::path::PathBuf::from(format!(
+            "/tmp/bulwark-lockfork-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = TestPathCleanup::directory(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let requested = base.join("consent.sock");
+        let node = bound_path(&requested);
+        let socket_dir = node.parent().unwrap().to_path_buf();
+        let first = SocketProvider::bind(&requested, i32::MAX, Duration::from_millis(1)).unwrap();
+
+        let opened = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let opened_in_binder = Arc::clone(&opened);
+        let release_in_binder = Arc::clone(&release);
+        let requested_in_binder = requested.clone();
+        let binder = std::thread::spawn(move || {
+            SocketProvider::bind_with_lock_hook(
+                &requested_in_binder,
+                i32::MAX,
+                Duration::from_millis(1),
+                |attempt| {
+                    if attempt == 0 {
+                        opened_in_binder.wait();
+                        release_in_binder.wait();
+                    }
+                },
+            )
+        });
+        opened.wait();
+
+        // Fork while `first` holds its lock: the child stands in for any
+        // concurrent spawn that has not exec'd yet. It only blocks on the pipe
+        // and exits, both async-signal-safe after fork in a threaded process.
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe writes two fds into a valid two-element array.
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0, "pipe");
+        let (wait_fd, release_fd) = (pipe_fds[0], pipe_fds[1]);
+        // Keep both ends out of other tests' exec'd children; fork ignores it.
+        // SAFETY: F_SETFD on the two fds pipe just returned.
+        unsafe {
+            libc::fcntl(wait_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(release_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        // SAFETY: the child calls only read and _exit before terminating.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            let mut byte = 0u8;
+            // SAFETY: async-signal-safe calls only; never returns into the test.
+            unsafe {
+                libc::read(wait_fd, &mut byte as *mut u8 as *mut libc::c_void, 1);
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: the parent no longer needs the child's read end.
+        unsafe { libc::close(wait_fd) };
+        let held = HeldForkChild { pid, release_fd };
+
+        // A witness description on the same inode shows the child's inherited
+        // flock survives teardown, so the binder's attempt-0 flock must contend.
+        let witness = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(socket_dir.join("lock"))
+            .unwrap();
+        drop(first);
+        assert!(
+            !socket_dir.exists(),
+            "the first provider must remove its lock directory before the old fd continues"
+        );
+        // SAFETY: non-blocking flock on our own witness fd.
+        let contended = unsafe { libc::flock(witness.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            (contended, std::io::Error::last_os_error().raw_os_error()),
+            (-1, Some(libc::EWOULDBLOCK)),
+            "the forked child must still hold the unlinked lock inode"
+        );
+        release.wait();
+
+        let second = binder
+            .join()
+            .expect("second binder thread")
+            .expect("second binder must retry past a lock held only by a forked child");
+        drop(held);
         assert!(
             node.exists(),
             "the retried binder must publish its socket node"
