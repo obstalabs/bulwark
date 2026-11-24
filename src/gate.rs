@@ -670,6 +670,9 @@ impl FanDecision {
 fn write_response_once(fan_fd: RawFd, response: libc::fanotify_response) -> std::io::Result<()> {
     #[cfg(feature = "fault-injection")]
     // WO-188@v1: leave outside ALLOWs live so they can expose event-fd reuse.
+    // WO-301@v2: fetch_update is deprecated in Rust 1.100, but try_update needs 1.95 and the
+    // declared MSRV is 1.74, so keep the call and allow only its deprecation here.
+    #[allow(deprecated)]
     if (!TEST_RESPONSE_DENY_ONLY.load(Ordering::SeqCst) || response.response == libc::FAN_DENY)
         && TEST_RESPONSE_WRITE_FAILURES
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {

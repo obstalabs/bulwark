@@ -51,6 +51,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # WO-301@v2: lint the fault-injection build too; its deprecated call went unseen.
+      - name: Clippy (fault-injection)
+        run: cargo clippy --all-targets --features fault-injection -- -D warnings
+
       - name: Build
         run: cargo build --verbose
 
