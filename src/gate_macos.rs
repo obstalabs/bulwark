@@ -267,8 +267,12 @@ pub(crate) fn run_with_floor(
 
     let temp = GateTemp::new()?;
     // WO-292@v1: validate the profile and build the pipes before fork.
+    // WO-302@v1: check the environment the trampoline will be exec'd with: the worker's
+    // prepared environment after a uid drop, else this process's.
     let mut floor = floor
-        .map(|profile| FloorLaunch::prepare(profile, command))
+        .map(|profile| {
+            FloorLaunch::prepare(profile, command, worker.as_ref().map(|w| w.env_entries()))
+        })
         .transpose()?;
     // WO-224@v1: hand the prebuilt environment to the child before it stops.
     // WO-224: keep environment lookups and allocation in the parent.
@@ -718,7 +722,8 @@ fn spawn_stopped(
 // uid 501. Fault-injection builds only; release binaries do not contain it.
 #[cfg(feature = "fault-injection")]
 pub(crate) fn run_floor_ungated(profile: String, command: &[String]) -> Result<i32> {
-    let mut floor = FloorLaunch::prepare(profile, command)?;
+    // WO-302@v1: no uid drop here, so the trampoline inherits this process's environment.
+    let mut floor = FloorLaunch::prepare(profile, command, None)?;
     let child = spawn_stopped(command, None, Some(&floor))?;
     floor.close_child_ends();
     let pid = child.pid;

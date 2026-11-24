@@ -18,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 <!-- WO-292@v1: record the internal install path ahead of the CLI flag. -->
 - Added an internal macOS launcher that installs the read floor before the agent runs and
   does not start the agent unless the floor is confirmed; not yet reachable from the CLI.
+<!-- WO-302@v1: record the loader-variable refusal on the internal floor path. -->
+- The internal macOS read-floor launcher refuses to start when the agent's environment
+  contains a `DYLD_` loader variable, which would load code before the floor applies.
 <!-- WO-294@v1: record the pull-request check for published sections. -->
 - CI refuses a pull request that adds lines to an already-released changelog section.
 <!-- WO-295: record that required Rust checks and release builds use a fixed compiler. -->
