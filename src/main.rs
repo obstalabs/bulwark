@@ -3660,6 +3660,15 @@ pub(crate) struct Worker {
     envp: Vec<*mut libc::c_char>,
 }
 
+// WO-302@v1: the read floor checks the exact NAME=VALUE entries the worker will exec with.
+#[cfg(target_os = "macos")]
+impl Worker {
+    // WO-302@v1: read-only view of the prepared environment, for checks before fork.
+    pub(crate) fn env_entries(&self) -> &[CString] {
+        &self._entries
+    }
+}
+
 // WO-224@v1: the unsupported gate never starts a worker.
 // WO-224: keep its credential-only interface and fail-closed behavior.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

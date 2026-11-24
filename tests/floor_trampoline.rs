@@ -117,6 +117,13 @@ mod floored {
     fn floor_spawn(args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bulwark"));
         cmd.arg("__floor-spawn").args(args).env("LC_ALL", "C");
+        // WO-302@v1: cargo test exports DYLD_FALLBACK_LIBRARY_PATH, which the floor now
+        // refuses; only a variable a test sets on purpose may reach the launch.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("DYLD_") {
+                cmd.env_remove(key);
+            }
+        }
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -368,6 +375,80 @@ mod floored {
             !status.success(),
             "outside process exited normally: {status}"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // WO-302@v1: a constructor that records which bulwark entry point loaded it.
+    const MARKER_DYLIB_SOURCE: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <crt_externs.h>
+__attribute__((constructor)) static void marker(void) {
+    const char *out = getenv("FLOOR_TEST_MARKER");
+    if (!out) return;
+    FILE *f = fopen(out, "a");
+    if (!f) return;
+    fprintf(f, "role=%s\n", *_NSGetArgc() > 1 ? (*_NSGetArgv())[1] : "(none)");
+    fclose(f);
+}
+"#;
+
+    // WO-302@v1: a loader variable in the launch environment refuses before fork: the
+    // injected library loads in the launcher (the positive control) and never in the
+    // trampoline, and the agent never runs.
+    #[test]
+    fn loader_variable_refuses_before_the_trampoline_runs() {
+        require_non_root();
+        let dir = scratch("dyld");
+        let source = dir.join("marker.c");
+        let dylib = dir.join("marker.dylib");
+        fs::write(&source, MARKER_DYLIB_SOURCE).unwrap();
+        let cc = Command::new("/usr/bin/cc")
+            .args(["-dynamiclib", "-o"])
+            .arg(&dylib)
+            .arg(&source)
+            .output()
+            .expect("run /usr/bin/cc (Xcode command line tools)");
+        assert!(
+            cc.status.success(),
+            "building the marker dylib failed: {cc:?}"
+        );
+        let decoy = dir.join("decoy.txt");
+        fs::write(&decoy, "decoy\n").unwrap();
+        let markers = dir.join("markers.txt");
+        let ran = dir.join("ran");
+
+        let out = floor_spawn(
+            &[
+                "--protect",
+                decoy.to_str().unwrap(),
+                "--",
+                "/usr/bin/touch",
+                ran.to_str().unwrap(),
+            ],
+            &[
+                ("DYLD_INSERT_LIBRARIES", dylib.to_str().unwrap()),
+                ("FLOOR_TEST_MARKER", markers.to_str().unwrap()),
+            ],
+        );
+        let text = stderr(&out);
+        assert!(
+            !out.status.success()
+                && text.contains("read floor refused")
+                && text.contains("DYLD_INSERT_LIBRARIES")
+                && text.contains("nothing was run"),
+            "{out:?}"
+        );
+        let recorded = fs::read_to_string(&markers).unwrap_or_default();
+        assert!(
+            recorded.contains("role=__floor-spawn"),
+            "the marker library never loaded, so its absence below proves nothing: {recorded:?}"
+        );
+        assert!(
+            !recorded.contains("role=__floor-exec"),
+            "the trampoline ran with the loader variable: {recorded:?}"
+        );
+        assert!(!ran.exists(), "the agent ran after the refusal");
         fs::remove_dir_all(dir).unwrap();
     }
 }

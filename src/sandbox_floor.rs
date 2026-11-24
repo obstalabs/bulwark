@@ -401,12 +401,61 @@ mod install {
         timeout: Duration,
     }
 
+    // WO-302@v1: dyld honours variables with this prefix in a binary built without the
+    // hardened runtime, so one in the trampoline's environment loads code before sandbox_init.
+    const LOADER_VARIABLE_PREFIX: &[u8] = b"DYLD_";
+
+    // WO-302@v1: refuse, with the variable names, rather than strip them: the operator set
+    // them, and silently changing the agent's environment would hide that.
+    fn refuse_loader_variables(names: &[Vec<u8>]) -> Result<()> {
+        let mut found: Vec<String> = names
+            .iter()
+            .filter(|name| name.starts_with(LOADER_VARIABLE_PREFIX))
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        anyhow::ensure!(
+            found.is_empty(),
+            "read floor refused: the environment the agent would start with contains {}; dyld \
+             would load code from these into the launch before the read floor applies. Unset \
+             them and run again; nothing was run",
+            found.join(", ")
+        );
+        Ok(())
+    }
+
+    // WO-302@v1: the variable names of the environment the trampoline will be exec'd with:
+    // the worker's prepared NAME=VALUE entries, or the inherited environment without a drop.
+    fn trampoline_env_names(worker_env: Option<&[CString]>) -> Vec<Vec<u8>> {
+        match worker_env {
+            Some(entries) => entries
+                .iter()
+                .map(|entry| {
+                    let bytes = entry.as_bytes();
+                    bytes.split(|&b| b == b'=').next().unwrap_or(bytes).to_vec()
+                })
+                .collect(),
+            None => std::env::vars_os()
+                .map(|(name, _)| name.as_bytes().to_vec())
+                .collect(),
+        }
+    }
+
     // WO-292@v1: the launcher side of the handshake.
     impl FloorLaunch {
         // WO-292@v1: validate the profile and build the pipes and trampoline argv in the
         // parent, before fork.
-        pub(crate) fn prepare(profile: String, command: &[String]) -> Result<Self> {
+        // WO-302@v1: `worker_env` is the dropped worker's environment; None means the
+        // trampoline inherits this process's environment.
+        pub(crate) fn prepare(
+            profile: String,
+            command: &[String],
+            worker_env: Option<&[CString]>,
+        ) -> Result<Self> {
             anyhow::ensure!(!command.is_empty(), "read floor: no command given");
+            // WO-302@v1: checked before fork, so neither the trampoline nor the agent runs.
+            refuse_loader_variables(&trampoline_env_names(worker_env))?;
             anyhow::ensure!(
                 !profile.is_empty() && profile.len() <= MAX_PROFILE_BYTES,
                 "read floor profile must be 1 to {MAX_PROFILE_BYTES} bytes (got {})",
@@ -860,15 +909,58 @@ mod install {
                 ("x".repeat(MAX_PROFILE_BYTES + 1), command),
                 ("(version 1)".to_string(), Vec::new()),
             ] {
-                assert!(FloorLaunch::prepare(profile, &command).is_err());
+                // WO-302@v1: an empty worker environment keeps this independent of the host's.
+                assert!(FloorLaunch::prepare(profile, &command, Some(&[])).is_err());
+            }
+        }
+
+        // WO-302@v1: a loader variable in the worker environment refuses by name; values and
+        // other prefixes do not trigger it.
+        #[test]
+        fn prepare_refuses_loader_variables_by_name() {
+            let command = vec!["/bin/true".to_string()];
+            let env = |entries: &[&str]| -> Vec<CString> {
+                entries.iter().map(|e| CString::new(*e).unwrap()).collect()
+            };
+            let refused = env(&[
+                "PATH=/usr/bin",
+                "DYLD_INSERT_LIBRARIES=/tmp/x.dylib",
+                "DYLD_LIBRARY_PATH=/tmp",
+            ]);
+            let err = FloorLaunch::prepare("(version 1)".into(), &command, Some(&refused))
+                .err()
+                .expect("a DYLD_ variable must refuse")
+                .to_string();
+            assert!(
+                err.contains("DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH")
+                    && err.contains("before the read floor applies")
+                    && err.contains("nothing was run"),
+                "{err}"
+            );
+            assert!(
+                !err.contains("/tmp/x.dylib"),
+                "the refusal must not echo values: {err}"
+            );
+            for entries in [
+                vec!["NOT_DYLD_X=1"],
+                vec!["dyld_insert_libraries=/tmp/x.dylib"],
+                vec!["NOTE=DYLD_INSERT_LIBRARIES=/tmp/x.dylib"],
+            ] {
+                assert!(
+                    FloorLaunch::prepare("(version 1)".into(), &command, Some(&env(&entries)))
+                        .is_ok(),
+                    "{entries:?} must not refuse"
+                );
             }
         }
 
         // WO-292@v1: the pipe ends a child inherits sit above the trampoline's fixed slots.
         #[test]
         fn prepared_pipes_sit_above_the_reserved_descriptors() {
+            // WO-302@v1: an empty worker environment keeps this independent of the host's.
             let launch =
-                FloorLaunch::prepare("(version 1)".into(), &["/bin/true".to_string()]).unwrap();
+                FloorLaunch::prepare("(version 1)".into(), &["/bin/true".to_string()], Some(&[]))
+                    .unwrap();
             for fd in [
                 launch.profile_tx.as_ref().unwrap().as_raw_fd(),
                 launch.status_rx.as_raw_fd(),

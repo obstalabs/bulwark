@@ -88,6 +88,11 @@ prefer an unattended/CI agent that does not need root at all.
 This gap is inherent to the ES interface — there is no kernel-enforced macOS floor
 today — and is documented rather than hidden.
 
+<!-- WO-302@v1: the read floor refuses loader variables in the launch environment. -->
+The read floor in development (not yet reachable from the CLI) refuses to start when
+the environment the agent would start with contains a `DYLD_` variable, because dyld would
+load that code into the launch before the floor applies; unset the variable and run again.
+
 **Two further macOS residuals, stated plainly:**
 
 - **The privilege drop is not irreversible on macOS.** On Linux the drop sets
