@@ -29,6 +29,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - macOS release tooling writes the two hardware-seal commands to `run-seals.sh`.
 <!-- WO-300@v1: record that a stale, child-held consent lock no longer refuses a new run. -->
 - A consent-socket bind retries instead of reporting another live run when the old lock was already removed but a just-forked child still held it.
+<!-- WO-301@v2: record that CI now lints the fault-injection build. -->
+- Linux CI runs clippy on the `fault-injection` build, which now compiles cleanly under Rust 1.100.0.
 
 ### Security
 <!-- WO-304@v1: record the reviewed supply-chain exception and why bulwark is not affected. -->
