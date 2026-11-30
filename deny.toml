@@ -11,7 +11,18 @@ version = 2
 yanked = "deny"
 # If a specific advisory ever needs a documented, reviewed exception, add its
 # RUSTSEC id here with a comment explaining why — never blanket-ignore.
-ignore = []
+#
+# WO-304@v1: RUSTSEC-2026-0620, curve25519-dalek 4.1.3 (via ed25519-dalek 2.2.0, whose
+# version requirement keeps it on 4.x). The bug is in the AVX-512 scalar-multiplication
+# backend, which in 4.0.0-4.1.3 is compiled only on a nightly toolchain and selected at
+# runtime on CPUs with avx512ifma and avx512vl. Bulwark builds on the stable toolchain
+# pinned in rust-toolchain.toml and sets no target-feature, target-cpu or
+# curve25519_dalek_backend flag, so that backend is never built. Remove this entry when
+# ed25519-dalek allows a patched curve25519-dalek, or at once if bulwark ever builds on
+# nightly or enables AVX-512 target features. Reviewed by the operator, 2026-11-30.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in curve25519-dalek 4.x; bulwark builds on pinned stable with no AVX-512 flags" },
+]
 
 [licenses]
 # Bulwark is AGPL-3.0-or-later. Every dependency below is a permissive license
