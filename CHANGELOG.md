@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - macOS release tooling writes the two hardware-seal commands to `run-seals.sh`.
 
 ### Security
+<!-- WO-304@v1: record the reviewed supply-chain exception and why bulwark is not affected. -->
+- The supply-chain check carries one documented exception, RUSTSEC-2026-0620: it affects
+  curve25519-dalek's AVX-512 backend, which in the 4.x line is built only on nightly; bulwark
+  builds on a pinned stable toolchain and never compiles it.
 <!-- WO-284: record that macOS runs authenticate the gate before spawning it. -->
 - macOS: `bulwark run` and `bulwark launch` verify the Endpoint Security gate
   bundle against the `install-root` signing requirement before starting the gate,
