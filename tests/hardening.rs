@@ -11,7 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+// WO-303@v2: use a monotonic clock for the socket startup deadline.
+use std::time::{Duration, Instant};
 
 // WO-12@v1: drive the built binary so fail-closed shutdown is tested as shipped.
 fn bin() -> PathBuf {
@@ -845,8 +846,9 @@ fn launcher_held_descriptor_is_closed_before_the_agent_runs() {
 
 // WO-283@v1: documents the known residual: a descriptor passed after launch by a process
 // outside the supervised tree (SCM_RIGHTS) is readable by the agent. Not a defect to fix here.
+// WO-303@v2: declare the Python receiver capability required by the root test.
 #[test]
-#[ignore = "requires Linux + root for fanotify + python3 (skips itself without it)"]
+#[ignore = "requires Linux + root for fanotify + python3 >= 3.9 with socket.recv_fds"]
 fn documented_residual_scm_rights_descriptor_from_outside_is_readable() {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -859,10 +861,8 @@ fn documented_residual_scm_rights_descriptor_from_outside_is_readable() {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !has_python {
-        eprintln!("skipping: python3 with socket.recv_fds is unavailable");
-        return;
-    }
+    // WO-303@v2: fail the test when its Python receiver cannot run.
+    assert!(has_python, "requires python3 >= 3.9 with socket.recv_fds");
 
     let dir = scratch("wo283-scm");
     let decoy = dir.join("decoy.env");
@@ -894,16 +894,34 @@ sys.stdout.flush()\n";
         .expect("spawn bulwark");
 
     // WO-283: wait for the agent's listener; kill the run rather than hang if it never appears.
-    let mut waited = 0;
-    while !sock.exists() {
-        if waited >= 100 {
-            let _ = child.kill();
-            panic!("agent never created its receiving socket");
-        }
+    // WO-303@v2: share the ten-second budget between socket creation and connection retries.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !sock.exists() {
         thread::sleep(Duration::from_millis(100));
-        waited += 1;
     }
-    let conn = UnixStream::connect(&sock).expect("connect to agent socket");
+    if Instant::now() >= deadline {
+        let _ = child.kill();
+        panic!("agent never created its receiving socket");
+    }
+    // WO-303@v2: bind creates the path before listen, so retry connection refusals until the deadline.
+    let conn = loop {
+        match UnixStream::connect(&sock) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                if Instant::now() >= deadline {
+                    break Err(err);
+                }
+            }
+            result => break result,
+        }
+    }
+    .unwrap_or_else(|err| {
+        let _ = child.kill();
+        panic!("connect to agent socket: {err}");
+    });
     unsafe {
         let payload = *b"x";
         let mut iov = libc::iovec {

@@ -180,6 +180,10 @@ jobs:
       - name: Consent socket integration tests (off-band, root)
         run: ${{ steps.priv.outputs.run }} "$(command -v cargo)" test --test consent_socket -- --ignored --test-threads=1
 
+      # WO-303@v2: log the Python receiver capability, cgroup type, and kernel for the root suite.
+      - name: Probe the root-suite lane
+        run: python3 -c 'import sys, socket; print(sys.version.split()[0], hasattr(socket, "recv_fds"))'; stat -fc %T /sys/fs/cgroup; uname -r
+
       - name: Hardening integration tests (bind-mount, graceful teardown, root)
         run: ${{ steps.priv.outputs.run }} "$(command -v cargo)" test --test hardening -- --ignored --test-threads=1
 
