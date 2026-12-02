@@ -899,7 +899,8 @@ sys.stdout.flush()\n";
     while Instant::now() < deadline && !sock.exists() {
         thread::sleep(Duration::from_millis(100));
     }
-    if Instant::now() >= deadline {
+    // WO-303@v2: fail only when the socket is still missing; one created at the deadline still connects.
+    if !sock.exists() {
         let _ = child.kill();
         panic!("agent never created its receiving socket");
     }
