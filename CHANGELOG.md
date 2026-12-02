@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+<!-- WO-303@v2: record the stricter residual test and the root suite's CI probe. -->
+- The Linux SCM_RIGHTS residual test requires Python 3.9+ with `socket.recv_fds` and retries connection refusals. CI reports the root suite's Python version, `recv_fds` support, cgroup filesystem type, and kernel release.
 <!-- WO-283@v1: pin the inherited-descriptor closure and its documented residual. -->
 - Linux root tests pin that a descriptor the launcher leaves open is closed before the
   agent runs, and document that a descriptor passed later over a Unix socket from outside
