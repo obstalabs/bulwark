@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+<!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->
+- Remote-consent tests assert the first protected read was denied (non-zero exit, kernel denial text, and a `decision:deny` receipt for the protected inode stamped strictly earlier than the relay's `allow-session` grant) and that the cache-allow receipt is not earlier than that grant, so premature cache authorization or an allow-everything remote gate fails. The SSH deploy tests assert that the local operator received the prompt-lane consent prompt for the protected file on stderr before the grant, that pre-grant reads stay denied, and that the relayed allow decision and post-grant read occur only after the grant (the SSH path writes no receipts file).
 <!-- WO-303@v2: record the stricter residual test and the root suite's CI probe. -->
 - The Linux SCM_RIGHTS residual test requires Python 3.9+ with `socket.recv_fds` and retries connection refusals. CI reports the root suite's Python version, `recv_fds` support, cgroup filesystem type, and kernel release.
 <!-- WO-283@v1: pin the inherited-descriptor closure and its documented residual. -->
