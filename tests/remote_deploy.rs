@@ -14,9 +14,18 @@
 //!    fails cleanly.
 
 use std::fs;
-use std::io::Write;
+// WO-225: stream stdout/stderr concurrently with timestamps so the SSH tests can
+// prove prompt-lane delivery before consent grants and allow-only-after-grant order.
+use std::io::{BufRead, BufReader, Write};
+// WO-225: stat the protected file for the dev+ino identity the gate's decision
+// lines record (nullbot@localhost shares this host, so local stat == remote inode).
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::process::Command;
+// WO-225: pipe stdout/stderr directly to timestamp operator prompts and gate decisions.
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 // WO-18@v1: drive the built binary that auto-deploy ships to the remote host.
 fn bin() -> PathBuf {
@@ -37,6 +46,51 @@ fn scratch(tag: &str) -> PathBuf {
 
 const TARGET: &str = "nullbot@localhost";
 
+// WO-225: read a child stream line-by-line with monotonic arrival timestamps so
+// the SSH tests can prove prompt-lane arrival on local stderr precedes the grant
+// and every allow/secret read occurs only after the grant.
+fn spawn_line_reader<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    notify_prefix: Option<String>,
+    notify_tx: Option<mpsc::SyncSender<Instant>>,
+) -> thread::JoinHandle<Vec<(Instant, String)>> {
+    thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut notified = false;
+        for line in BufReader::new(pipe).lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let now = Instant::now();
+            if !notified {
+                if let (Some(prefix), Some(tx)) = (&notify_prefix, &notify_tx) {
+                    if line.starts_with(prefix) {
+                        let _ = tx.try_send(now);
+                        notified = true;
+                    }
+                }
+            }
+            lines.push((now, line));
+        }
+        lines
+    })
+}
+
+// WO-225: reassemble timestamped lines into a single log buffer for existing
+// substring assertions and failure diagnostics.
+fn join_lines(lines: &[(Instant, String)]) -> String {
+    let mut out = lines
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 /// `--auto allow-session`: the remote read of a protected file is denied on first
 /// touch, the local relay auto-answers allow-session, and the second read passes
 /// from cache. No interactive tty needed.
@@ -47,15 +101,25 @@ fn auto_allow_session_lets_second_read_through() {
     let dir = scratch("auto");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=wo18\n").unwrap();
+    // WO-225: canonicalize so path markers match /proc/self/fd/<fd> (src/gate.rs
+    // inode_of_fd) verbatim in both decision lines and rendered operator prompts.
+    let secret_path = fs::canonicalize(&secret).unwrap_or_else(|_| secret.clone());
     let agent_out = dir.join("out.txt");
 
     // The agent reads the secret twice with a gap; the relay grants between them.
+    // WO-225: record the FIRST read's exit alongside its text (both already flow
+    // back over captured stdout) so the pre-grant denial is asserted — previously
+    // only r2 was checked, which an allow-everything remote gate also satisfies.
     let inner = format!(
-        "echo r1=[$(cat {s} 2>&1)]; sleep 3; echo r2=[$(cat {s} 2>&1)]",
-        s = secret.display()
+        "r1=$(cat {s} 2>&1); rc1=$?; echo \"r1=[$r1] rc1=$rc1\"; \
+         sleep 3; echo r2=[$(cat {s} 2>&1)]",
+        s = secret_path.display()
     );
 
-    let out = Command::new(bin())
+    // WO-225: pipe stdout and stderr separately and timestamp each line live so
+    // we verify the operator's rendered prompt arrived on local stderr (off agent
+    // stdout) BEFORE the gate allowed the second read.
+    let mut child = Command::new(bin())
         .args([
             "ssh",
             TARGET,
@@ -67,24 +131,157 @@ fn auto_allow_session_lets_second_read_through() {
             "--auto-worker-uid",
             "--protect",
         ])
-        .arg(&secret)
+        .arg(&secret_path)
         // WO-149@v1: forward this test's own integrity state to the remote run.
         .arg("--state")
         .arg(dir.join("state.toml"))
         .args(["--", "bash", "-c", &inner])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("spawn bulwark ssh");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stdout_reader = spawn_line_reader(child.stdout.take().unwrap(), None, None);
+    let stderr_reader = spawn_line_reader(child.stderr.take().unwrap(), None, None);
+    let stdout_lines = stdout_reader.join().expect("join stdout reader");
+    let stderr_lines = stderr_reader.join().expect("join stderr reader");
+    let status = child.wait().expect("wait bulwark ssh");
+    let stdout_text = join_lines(&stdout_lines);
+    let stderr_text = join_lines(&stderr_lines);
+    let combined = format!("{stdout_text}{stderr_text}");
     fs::write(&agent_out, &combined).ok();
+    assert!(
+        status.success(),
+        "bulwark ssh must exit cleanly; status {status}; got:\n{combined}"
+    );
+
+    // WO-225: the FIRST read ran before `sleep 3`, i.e. before the relay's
+    // allow-session could land — its captured line must show a DENIAL: non-zero
+    // cat exit + kernel deny text, never the secret. fanotify denies with EPERM
+    // ("Operation not permitted", src/gate.rs); "Permission denied" (EACCES) is
+    // accepted for surfaces that deny with it. Neither appears on a successful read.
+    // WO-225: match the agent's OUTPUT line (starts with `r1=[`), not a diagnostic
+    // echo of the payload script, which also contains the literal `r1=[`.
+    let r1_line = combined
+        .lines()
+        .find(|l| l.starts_with("r1=["))
+        .unwrap_or_else(|| panic!("first read never captured; got:\n{combined}"));
+    let rc1: i32 = r1_line
+        .split("rc1=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("first read exit code not captured; got:\n{combined}"));
+    assert_ne!(
+        rc1, 0,
+        "first read must exit non-zero (denied before allow-session); got:\n{combined}"
+    );
+    assert!(
+        r1_line.contains("Operation not permitted") || r1_line.contains("Permission denied"),
+        "first read must show the kernel denial before allow-session; got:\n{combined}"
+    );
+    assert!(
+        !r1_line.contains("SECRETVALUE"),
+        "first read must not leak the secret before the grant; got:\n{combined}"
+    );
 
     // The second read must succeed (cache populated by the allow-session grant).
     assert!(
         combined.contains("r2=[SECRETVALUE=wo18"),
         "second read should pass after allow-session; got:\n{combined}"
+    );
+    // WO-225: locate r2's arrival timestamp on stdout so we can order it against
+    // the operator prompt/grant on local stderr.
+    let (r2_ts, _) = stdout_lines
+        .iter()
+        .find(|(_, l)| l.starts_with("r2=[SECRETVALUE=wo18"))
+        .unwrap_or_else(|| panic!("r2 line missing on stdout; got:\n{combined}"));
+
+    // WO-225: prove the operator side received a real consent prompt for THIS
+    // protected file on the prompt lane BEFORE delivering `--auto allow-session`.
+    // cmd_ssh (src/main.rs) parses `CONSENT\t...` with a non-empty `grant=` from
+    // the prompt lane and renders it on LOCAL stderr (off agent stdout) via
+    // remote::render_prompt (src/remote.rs) immediately before writing the grant
+    // to the verdict lane. Checking stderr_lines prevents stdout spoofing and
+    // kills any gate that denies once and allows without emitting a prompt.
+    let prompt_prefix = format!(
+        "[bulwark] consent needed on {TARGET}: {}  (via ",
+        secret_path.display()
+    );
+    let (prompt_ts, _) = stderr_lines
+        .iter()
+        .find(|(_, l)| l.starts_with(&prompt_prefix) && l.ends_with(')'))
+        .unwrap_or_else(|| {
+            panic!(
+                "operator side never received a consent prompt for the protected file \
+                 on stderr (prompt lane); expected prefix {prompt_prefix:?}; \
+                 stderr:\n{stderr_text}\ncombined:\n{combined}"
+            )
+        });
+
+    // WO-225: the SSH path writes NO receipts file — `bulwark ssh` has no
+    // --receipts flag and the remote gate line omits it (WO-272), so WO-9 AC7's
+    // per-decision log reaches the launcher only as the gate's relayed stderr
+    // decision lines (src/receipt.rs human_decision_line, the human sink of the
+    // same receipt record). Assert what this path CAN show: the gate itself
+    // recorded a deny naming the protected inode+path for the first read, then
+    // an allow for the second ONLY AFTER the operator prompt/grant. An unrelated
+    // read failure yields cat's error text, never a `[bulwark] deny` decision line
+    // for this inode.
+    let meta = fs::metadata(&secret_path).expect("stat the protected file");
+    let identity = format!("dev={} ino={} ", meta.dev(), meta.ino());
+    let path_marker = format!("path={}", secret_path.display());
+    let (deny_ts, deny_line) = stdout_lines
+        .iter()
+        .chain(stderr_lines.iter())
+        .find(|(_, l)| l.starts_with("[bulwark] deny ") && l.contains(&path_marker))
+        .unwrap_or_else(|| {
+            panic!("no gate deny decision line for the protected file; got:\n{combined}")
+        });
+    assert!(
+        deny_line.contains(&identity),
+        "the deny decision line must name the protected inode; got:\n{deny_line}"
+    );
+    let allow_entries: Vec<&(Instant, String)> = stdout_lines
+        .iter()
+        .chain(stderr_lines.iter())
+        .filter(|(_, l)| l.starts_with("[bulwark] allow ") && l.contains(&path_marker))
+        .collect();
+    let (allow_ts, allow_line) = allow_entries.first().copied().unwrap_or_else(|| {
+        panic!(
+            "no gate allow decision line for the protected file after the grant; \
+             got:\n{combined}"
+        )
+    });
+    assert!(
+        allow_line.contains(&identity),
+        "the allow decision line must name the protected inode; got:\n{allow_line}"
+    );
+    // WO-225: the deny record precedes the allow record in the relayed stream —
+    // the first read was denied before the allow-session let the second through.
+    let deny_pos = combined.find(deny_line.as_str()).unwrap();
+    let allow_pos = combined.find(allow_line.as_str()).unwrap();
+    assert!(
+        deny_pos < allow_pos,
+        "the gate's deny record must precede its allow record; got:\n{combined}"
+    );
+    assert!(
+        deny_ts < allow_ts,
+        "the gate's deny decision must arrive before its allow decision; got:\n{combined}"
+    );
+    // WO-225: every allow decision for the protected file and the successful r2
+    // read must occur AFTER the operator received the consent prompt (and
+    // delivered `--auto allow-session` on the verdict lane).
+    assert!(
+        allow_entries
+            .iter()
+            .all(|(ts, l)| l.contains(&identity) && *ts >= *prompt_ts),
+        "no gate allow decision for the protected file may precede the operator \
+         consent prompt/grant; got:\n{combined}"
+    );
+    assert!(
+        *r2_ts >= *prompt_ts,
+        "the second read must succeed only after the operator received the consent \
+         prompt and delivered allow-session; got:\n{combined}"
     );
 }
 
@@ -98,10 +295,22 @@ fn interactive_operator_grants_locally() {
     let dir = scratch("interactive");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=interactive\n").unwrap();
+    // WO-225: canonicalize so path markers match /proc/self/fd/<fd> verbatim.
+    let secret_path = fs::canonicalize(&secret).unwrap_or_else(|_| secret.clone());
 
+    // WO-225: attempt TWO reads BEFORE the operator grants (r1 + rpre after 1s)
+    // and one read AFTER the grant (r2 after sleep 3). Holding back stdin until
+    // both the prompt and rpre arrive proves constructively that: (a) the prompt
+    // for the protected file was emitted on the prompt lane BEFORE the grant,
+    // (b) a gate that denies once and then allows without consent fails on rpre,
+    // and (c) r2 is allowed ONLY AFTER the operator sends allow-session.
     let inner = format!(
-        "echo r1=[$(cat {s} 2>&1)]; sleep 3; echo r2=[$(cat {s} 2>&1)]",
-        s = secret.display()
+        "r1=$(cat {s} 2>&1); rc1=$?; echo \"r1=[$r1] rc1=$rc1\"; \
+         sleep 1; \
+         rpre=$(cat {s} 2>&1); rcpre=$?; echo \"rpre=[$rpre] rcpre=$rcpre\"; \
+         sleep 3; \
+         echo r2=[$(cat {s} 2>&1)]",
+        s = secret_path.display()
     );
 
     // WO-110@v4: interactive consent requires a worker distinct from the lane owner.
@@ -115,29 +324,65 @@ fn interactive_operator_grants_locally() {
             "--auto-worker-uid",
             "--protect",
         ])
-        .arg(&secret)
+        .arg(&secret_path)
         // WO-149@v1: forward this test's own integrity state to the remote run.
         .arg("--state")
         .arg(dir.join("state.toml"))
         .args(["--", "bash", "-c", &inner])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bulwark ssh");
 
-    // Feed an allow-session answer to the local operator prompt. Send a couple,
-    // so the first protected open is granted regardless of prompt timing.
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        let _ = stdin.write_all(b"a\na\n");
-        // drop stdin -> EOF after our answers
-    }
-    let out = child.wait_with_output().expect("wait");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let prompt_prefix = format!(
+        "[bulwark] consent needed on {TARGET}: {}  (via ",
+        secret_path.display()
+    );
+    let (prompt_tx, prompt_rx) = mpsc::sync_channel::<Instant>(1);
+    let (rpre_tx, rpre_rx) = mpsc::sync_channel::<Instant>(1);
+    let stdout_reader = spawn_line_reader(
+        child.stdout.take().unwrap(),
+        Some("rpre=[".to_string()),
+        Some(rpre_tx),
+    );
+    let stderr_reader = spawn_line_reader(
+        child.stderr.take().unwrap(),
+        Some(prompt_prefix.clone()),
+        Some(prompt_tx),
+    );
+
+    // WO-225: hold stdin open WITHOUT granting until BOTH the rendered prompt
+    // for the protected file arrives on local stderr AND the pre-grant second
+    // read (rpre) completes. Only then send a single `a\n` (allow-session) and
+    // drop stdin (EOF = deny on any later prompt; intake_verdicts ignores deny).
+    let mut stdin = child.stdin.take().unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let prompt_seen = prompt_rx
+        .recv_timeout(wait_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    let rpre_seen = rpre_rx
+        .recv_timeout(wait_deadline.saturating_duration_since(Instant::now()))
+        .ok();
+    let grant_at = if prompt_seen.is_some() && rpre_seen.is_some() {
+        let now = Instant::now();
+        let wrote = stdin.write_all(b"a\n").is_ok() && stdin.flush().is_ok();
+        wrote.then_some(now)
+    } else {
+        None
+    };
+    drop(stdin);
+
+    let stdout_lines = stdout_reader.join().expect("join stdout reader");
+    let stderr_lines = stderr_reader.join().expect("join stderr reader");
+    let status = child.wait().expect("wait");
+    let stdout_text = join_lines(&stdout_lines);
+    let stderr_text = join_lines(&stderr_lines);
+    let combined = format!("{stdout_text}{stderr_text}");
+
+    assert!(
+        status.success(),
+        "interactive bulwark ssh must exit cleanly; status {status}; got:\n{combined}"
     );
     // WO-110@v4: witness the requested worker drop alongside the existing consent proof.
     assert!(
@@ -152,6 +397,146 @@ fn interactive_operator_grants_locally() {
     assert!(
         combined.contains("consent needed"),
         "operator should have seen a rendered prompt; got:\n{combined}"
+    );
+
+    // WO-225: verify the prompt for the protected file arrived on local stderr
+    // BEFORE the operator granted allow-session.
+    let prompt_at = prompt_seen.unwrap_or_else(|| {
+        panic!(
+            "operator never received a consent prompt for the protected file on stderr \
+             (prompt lane) before the grant; expected prefix {prompt_prefix:?}; \
+             stderr:\n{stderr_text}\ncombined:\n{combined}"
+        )
+    });
+    assert!(
+        stderr_lines
+            .iter()
+            .any(|(_, l)| l.starts_with(&prompt_prefix) && l.ends_with(')')),
+        "rendered prompt on stderr must match remote::render_prompt format; \
+         stderr:\n{stderr_text}"
+    );
+    let rpre_at = rpre_seen.unwrap_or_else(|| {
+        panic!("pre-grant retry (rpre) never captured before the grant; got:\n{combined}")
+    });
+    let grant_at = grant_at.unwrap_or_else(|| {
+        panic!("interactive operator never delivered allow-session; got:\n{combined}")
+    });
+    assert!(
+        prompt_at <= grant_at,
+        "consent prompt must arrive on the prompt lane before the grant; got:\n{combined}"
+    );
+    assert!(
+        rpre_at <= grant_at,
+        "pre-grant retry must complete before the grant; got:\n{combined}"
+    );
+
+    // WO-225: BOTH pre-grant reads (r1 and rpre) must be denied — rpre catches a
+    // gate that denies once and then allows without waiting for operator consent.
+    let (r1_ts, r1_line) = stdout_lines
+        .iter()
+        .find(|(_, l)| l.starts_with("r1=["))
+        .unwrap_or_else(|| panic!("first read never captured; got:\n{combined}"));
+    let rc1: i32 = r1_line
+        .split("rc1=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("first read exit code not captured; got:\n{combined}"));
+    assert_ne!(
+        rc1, 0,
+        "first read must exit non-zero before the grant; got:\n{combined}"
+    );
+    assert!(
+        r1_line.contains("Operation not permitted") || r1_line.contains("Permission denied"),
+        "first read must show kernel denial before the grant; got:\n{combined}"
+    );
+    assert!(
+        !r1_line.contains("SECRETVALUE"),
+        "first read must not leak the secret before the grant; got:\n{combined}"
+    );
+    assert!(
+        *r1_ts <= grant_at,
+        "first read must occur before the grant; got:\n{combined}"
+    );
+
+    let (_, rpre_line) = stdout_lines
+        .iter()
+        .find(|(_, l)| l.starts_with("rpre=["))
+        .unwrap_or_else(|| panic!("pre-grant retry never captured; got:\n{combined}"));
+    let rcpre: i32 = rpre_line
+        .split("rcpre=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("pre-grant retry exit code not captured; got:\n{combined}"));
+    assert_ne!(
+        rcpre, 0,
+        "second read BEFORE the grant must still exit non-zero (no allow without consent); \
+         got:\n{combined}"
+    );
+    assert!(
+        rpre_line.contains("Operation not permitted") || rpre_line.contains("Permission denied"),
+        "second read BEFORE the grant must still show kernel denial; got:\n{combined}"
+    );
+    assert!(
+        !rpre_line.contains("SECRETVALUE"),
+        "second read BEFORE the grant must not leak the secret; got:\n{combined}"
+    );
+
+    // WO-225: bind the relayed gate decision lines (the SSH path writes no
+    // receipts file) to the protected inode and to the grant timestamp.
+    let meta = fs::metadata(&secret_path).expect("stat the protected file");
+    let identity = format!("dev={} ino={} ", meta.dev(), meta.ino());
+    let path_marker = format!("path={}", secret_path.display());
+    let (deny_ts, deny_line) = stdout_lines
+        .iter()
+        .chain(stderr_lines.iter())
+        .find(|(_, l)| l.starts_with("[bulwark] deny ") && l.contains(&path_marker))
+        .unwrap_or_else(|| {
+            panic!("no gate deny decision line for the protected file; got:\n{combined}")
+        });
+    assert!(
+        deny_line.contains(&identity),
+        "the deny decision line must name the protected inode; got:\n{deny_line}"
+    );
+    assert!(
+        *deny_ts <= grant_at,
+        "the deny decision line must precede the grant; got:\n{combined}"
+    );
+
+    let allow_entries: Vec<&(Instant, String)> = stdout_lines
+        .iter()
+        .chain(stderr_lines.iter())
+        .filter(|(_, l)| l.starts_with("[bulwark] allow ") && l.contains(&path_marker))
+        .collect();
+    let (_, allow_line) = allow_entries.first().copied().unwrap_or_else(|| {
+        panic!("no gate allow decision line for the protected file after grant; got:\n{combined}")
+    });
+    assert!(
+        allow_line.contains(&identity),
+        "the allow decision line must name the protected inode; got:\n{allow_line}"
+    );
+    let deny_pos = combined.find(deny_line.as_str()).unwrap();
+    let allow_pos = combined.find(allow_line.as_str()).unwrap();
+    assert!(
+        deny_pos < allow_pos,
+        "the gate's deny record must precede its allow record; got:\n{combined}"
+    );
+    assert!(
+        allow_entries
+            .iter()
+            .all(|(ts, l)| l.contains(&identity) && *ts >= grant_at),
+        "no gate allow decision for the protected file may precede the interactive grant; \
+         got:\n{combined}"
+    );
+    let (r2_ts, _) = stdout_lines
+        .iter()
+        .find(|(_, l)| l.starts_with("r2=[SECRETVALUE=interactive"))
+        .unwrap_or_else(|| panic!("r2 line missing on stdout; got:\n{combined}"));
+    assert!(
+        *r2_ts >= grant_at,
+        "post-grant read must succeed only after the operator delivered allow-session; \
+         got:\n{combined}"
     );
 }
 
