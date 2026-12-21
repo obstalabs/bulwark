@@ -208,6 +208,11 @@ launches.
 
 ## Consent (platform divergence)
 
+<!-- WO-307: record the macOS runtime socket path and resolve the Homebrew binary before sudo. -->
+The macOS root default consent socket path is `/private/var/bulwark/consent.sock`.
+For a Homebrew install, invoke the client with
+`sudo "$(command -v bulwark)" consent --verdict <verdict>`.
+
 bulwark's consent model differs by platform, by design. **This divergence is
 intentional and is documented here rather than hidden.**
 

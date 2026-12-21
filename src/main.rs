@@ -1627,22 +1627,27 @@ fn verify_tree_root_owned(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// WO-307: /private/var passes the ancestor check on macOS and lets root create a private runtime directory.
+const MACOS_CONSENT_RUNTIME_DIR: &str = "/private/var/bulwark";
+
 /// WO-147@v1: the root-owned runtime consent socket path, shared by the
 /// root gate default and the non-root client's preference check.
+// WO-307: use the same macOS directory for discovery and for engine-side creation.
 fn runtime_consent_socket() -> PathBuf {
     if cfg!(target_os = "macos") {
-        PathBuf::from("/var/run/bulwark/consent.sock")
+        Path::new(MACOS_CONSENT_RUNTIME_DIR).join("consent.sock")
     } else {
         PathBuf::from("/run/bulwark/consent.sock")
     }
 }
 
 /// Default consent socket path. Root (euid 0) always uses the root-owned runtime
-/// dir — `/run/bulwark/consent.sock` (macOS `/var/run/bulwark/consent.sock`) —
+/// dir — `/run/bulwark/consent.sock` (macOS `/private/var/bulwark/consent.sock`) —
 /// REGARDLESS of `$XDG_RUNTIME_DIR`, so `ensure_root_parent` actually governs the
 /// root default. Non-root keeps `$XDG_RUNTIME_DIR/bulwark-consent.sock`, else
 /// `/tmp/bulwark-consent.sock`.
 // WO-147@v1: choose the root-owned runtime socket independently of user runtime state.
+// WO-307: document the macOS root default under the directory the engine can create.
 fn default_consent_socket() -> PathBuf {
     if unsafe { libc::geteuid() } == 0 {
         return runtime_consent_socket();
