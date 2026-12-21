@@ -27,6 +27,9 @@ pub enum Decision {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Allow,
     Deny,
+    // WO-314: two failed response writes leave the event without a kernel decision.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Unanswered,
 }
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
@@ -36,6 +39,8 @@ impl Decision {
         match self {
             Decision::Allow => "allow",
             Decision::Deny => "deny",
+            // WO-314: retain the existing fail-closed stderr label.
+            Decision::Unanswered => "deny",
         }
     }
 }
@@ -54,10 +59,21 @@ pub struct Receipt<'a> {
     /// not applicable (e.g. a plain allow of an unprotected file).
     pub source: &'a str,
     // WO-240@v1: shadow mode allows every open but must still name the protected ones.
+    // WO-314: other receipt flags can also appear outside watch.
     /// Set only by `bulwark watch`: the open was allowed, but the same policy
-    /// under `run` would have denied it. Serialized only when true, so every
-    /// receipt written outside watch keeps its existing bytes.
+    /// under `run` would have denied it. Serialized only when true.
     pub would_deny: bool,
+}
+
+// WO-314: carry Linux event markers separately so other receipt producers keep their existing schema.
+#[derive(Clone, Copy, Default)]
+pub struct ReceiptMarkers {
+    // WO-314: indicate when the depth budget left a parent unvisited.
+    pub ancestry_truncated: bool,
+    // WO-314: distinguish UTF-8 replacement from a literal replacement character.
+    pub path_lossy: bool,
+    // WO-314: expose the kernel's deleted-path suffix without changing the displayed path.
+    pub path_unlinked: bool,
 }
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
@@ -90,26 +106,50 @@ fn now_unix_millis() -> u128 {
 impl Receipt<'_> {
     // WO-3@v1: key the Linux permission gate to stable inode identity.
     /// Serialize to a single JSON line (no trailing newline).
+    // WO-314: keep existing callers on the marker-free serialization path.
     pub fn to_json_line(&self) -> String {
+        self.to_json_line_with_markers(ReceiptMarkers::default())
+    }
+
+    // WO-314: serialize accepted decisions and append only the event markers that apply.
+    fn to_json_line_with_markers(&self, markers: ReceiptMarkers) -> String {
         // WO-240@v1: append the shadow-mode flag only when set (additive field).
         let would = if self.would_deny {
             r#","would_deny":true"#
         } else {
             ""
         };
+        // WO-314: a response failure has no kernel-accepted decision to serialize.
+        let decision = match self.decision {
+            Decision::Allow => r#""allow""#,
+            Decision::Deny => r#""deny""#,
+            Decision::Unanswered => "null",
+        };
         // WO-240@v1: `{would}` is empty unless the shadow-mode flag is set.
-        format!(
-            r#"{{"ts_ms":{ts},"pid":{pid},"dev":{dev},"ino":{ino},"decision":"{dec}","source":"{src}","path":"{path}","ancestry":"{anc}","reason":"{reason}"{would}}}"#,
+        // WO-314: preserve the wire shape when no markers apply.
+        let mut line = format!(
+            r#"{{"ts_ms":{ts},"pid":{pid},"dev":{dev},"ino":{ino},"decision":{decision},"source":"{src}","path":"{path}","ancestry":"{anc}","reason":"{reason}"{would}"#,
             ts = now_unix_millis(),
             pid = self.pid,
             dev = self.dev,
             ino = self.ino,
-            dec = self.decision.as_str(),
             src = json_escape(self.source),
             path = json_escape(self.path),
             anc = json_escape(self.ancestry),
             reason = json_escape(self.reason),
-        )
+        );
+        // WO-314: each optional marker is independent and omitted when false.
+        if markers.ancestry_truncated {
+            line.push_str(r#","ancestry_truncated":true"#);
+        }
+        if markers.path_lossy {
+            line.push_str(r#","path_lossy":true"#);
+        }
+        if markers.path_unlinked {
+            line.push_str(r#","path_unlinked":true"#);
+        }
+        line.push('}');
+        line
     }
 }
 
@@ -267,14 +307,16 @@ impl LogSink {
     // WO-155@v1: send each decision to independently bounded sinks.
     // WO-173@v2: Linux-only: fanotify helper threads enqueue decision receipts.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn record(&self, r: &Receipt) {
+    // WO-314: deferred events carry the metadata captured when the event arrived.
+    pub fn record(&self, r: &Receipt, markers: ReceiptMarkers) {
         route(
             &self.file_tx,
             &self.stderr_tx,
             &self.file_counters,
             &self.stderr_counters,
             human_decision_line(r.decision, r),
-            Some(r.to_json_line()),
+            // WO-314: emit the captured markers only in the JSON sink.
+            Some(r.to_json_line_with_markers(markers)),
         );
     }
 
@@ -584,11 +626,17 @@ impl ReceiptLog {
         self.route(Some(r.to_json_line()), human_decision_line(r.decision, r));
     }
 
-    /// Record one decision in the receipts file only, with no stderr line.
     // WO-240@v1: shadow mode must not flood the watched agent's terminal with allows.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn record_file_only(&mut self, r: &Receipt) {
-        self.route(Some(r.to_json_line()), String::new());
+    // WO-314: attach Linux event markers to JSON while preserving existing stderr routing.
+    #[cfg(target_os = "linux")]
+    pub fn record_open(&mut self, r: &Receipt, markers: ReceiptMarkers, file_only: bool) {
+        // WO-314: keep the human receipt disabled for file-only watch traffic.
+        let human = if file_only {
+            String::new()
+        } else {
+            human_decision_line(r.decision, r)
+        };
+        self.route(Some(r.to_json_line_with_markers(markers)), human);
     }
 
     /// Record one dispatch-time hivebus key handoff (fingerprints only — never
@@ -894,6 +942,68 @@ mod tests {
             plain.ends_with(r#""reason":"watch: protected inode; run would deny"}"#),
             "{plain}"
         );
+    }
+
+    // WO-314: parse a permission receipt so marker presence is checked as JSON, including false.
+    fn receipt_json_with_markers(markers: ReceiptMarkers) -> serde_json::Value {
+        // WO-314: isolate the markers from watch and consent behavior in the fixture.
+        let receipt = Receipt {
+            pid: 42,
+            dev: 1,
+            ino: 2,
+            decision: Decision::Deny,
+            path: "/test",
+            ancestry: "test(42)",
+            reason: "denied",
+            source: "static",
+            would_deny: false,
+        };
+        serde_json::from_str(&receipt.to_json_line_with_markers(markers)).unwrap()
+    }
+
+    // WO-314: mark depth-limited ancestry and omit the marker for a complete chain.
+    #[test]
+    fn ancestry_truncated_is_written_only_when_set() {
+        assert_eq!(
+            receipt_json_with_markers(ReceiptMarkers {
+                ancestry_truncated: true,
+                ..ReceiptMarkers::default()
+            })["ancestry_truncated"],
+            true
+        );
+        assert!(receipt_json_with_markers(ReceiptMarkers::default())
+            .get("ancestry_truncated")
+            .is_none());
+    }
+
+    // WO-314: mark UTF-8 replacement and omit the marker for lossless paths.
+    #[test]
+    fn path_lossy_is_written_only_when_set() {
+        assert_eq!(
+            receipt_json_with_markers(ReceiptMarkers {
+                path_lossy: true,
+                ..ReceiptMarkers::default()
+            })["path_lossy"],
+            true
+        );
+        assert!(receipt_json_with_markers(ReceiptMarkers::default())
+            .get("path_lossy")
+            .is_none());
+    }
+
+    // WO-314: mark the kernel's deleted suffix and omit the marker for other paths.
+    #[test]
+    fn path_unlinked_is_written_only_when_set() {
+        assert_eq!(
+            receipt_json_with_markers(ReceiptMarkers {
+                path_unlinked: true,
+                ..ReceiptMarkers::default()
+            })["path_unlinked"],
+            true
+        );
+        assert!(receipt_json_with_markers(ReceiptMarkers::default())
+            .get("path_unlinked")
+            .is_none());
     }
 
     // WO-29@v1: derive fresh auditable Hivebus credentials for each dispatch.

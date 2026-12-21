@@ -80,7 +80,8 @@ fn read_stat(_pid: i32) -> Option<(String, i32)> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 /// Build the ancestry chain for `pid`, nearest first: `[pid, parent, ...]`,
 /// stopping at pid 1 or after `max_depth` hops.
-pub fn ancestry(pid: i32, max_depth: usize) -> Vec<ProcNode> {
+// WO-314: report whether the depth cap prevented visiting another ancestor.
+pub fn ancestry(pid: i32, max_depth: usize) -> (Vec<ProcNode>, bool) {
     let mut chain = Vec::new();
     let mut cur = pid;
     let mut depth = 0;
@@ -94,7 +95,8 @@ pub fn ancestry(pid: i32, max_depth: usize) -> Vec<ProcNode> {
             None => break,
         }
     }
-    chain
+    // WO-314: PID 1 is the natural end even when reached on the last hop.
+    (chain, depth == max_depth && cur > 1)
 }
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
@@ -144,7 +146,8 @@ mod tests {
     #[test]
     fn ancestry_of_self_is_nonempty_and_starts_with_self() {
         let me = std::process::id() as i32;
-        let chain = ancestry(me, 16);
+        // WO-314: keep the existing chain assertions over the extended result.
+        let (chain, _) = ancestry(me, 16);
         assert!(!chain.is_empty(), "self ancestry should not be empty");
         assert_eq!(chain[0].pid, me, "nearest node should be self");
     }

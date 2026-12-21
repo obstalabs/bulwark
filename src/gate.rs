@@ -13,6 +13,8 @@
 //! events exist. fanotify requires `CAP_SYS_ADMIN` (run as root).
 
 use std::ffi::CString;
+// WO-314: inspect the kernel path suffix before any UTF-8 replacement.
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,7 +28,8 @@ use crate::allowlist::AllowList;
 use crate::consent::{ConsentRequest, Source, Verdict};
 use crate::proctree;
 use crate::protect::{InodeKey, ProtectedSet};
-use crate::receipt::{Decision, LogSink, Receipt, ReceiptLog};
+// WO-314: carry path and ancestry fidelity into permission receipts.
+use crate::receipt::{Decision, LogSink, Receipt, ReceiptLog, ReceiptMarkers};
 
 const ANCESTRY_MAX_DEPTH: usize = 16;
 
@@ -62,8 +65,11 @@ pub enum GateMode<'a> {
 /// WO-154: a protected open handed to the consent worker. The event fd stays
 /// open (the kernel holds the open) until the worker writes its verdict. Owned
 /// strings (`req`) so the record outlives the loop iteration.
+// WO-314: retain event markers until the worker knows the response outcome.
 pub(crate) struct DeferredConsent {
     event_fd: RawFd,
+    // WO-314: preserve event-time metadata across the consent queue.
+    markers: ReceiptMarkers,
     req: ConsentRequest,
     pid: i32,
     key: InodeKey,
@@ -623,7 +629,8 @@ impl Drop for FanFd {
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
 /// Resolve the `(dev, ino)` and observed path of an event's file descriptor.
-fn inode_of_fd(fd: RawFd) -> Option<(InodeKey, String)> {
+// WO-314: capture path fidelity before converting the procfs target to a receipt string.
+fn inode_of_fd(fd: RawFd) -> Option<(InodeKey, String, ReceiptMarkers)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstat(fd, &mut st) };
     if rc != 0 {
@@ -634,10 +641,17 @@ fn inode_of_fd(fd: RawFd) -> Option<(InodeKey, String)> {
         ino: st.st_ino as u64,
     };
     let link = format!("/proc/self/fd/{fd}");
-    let path = std::fs::read_link(&link)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "?".to_string());
-    Some((key, path))
+    // WO-314: an unreadable link has no path evidence and keeps the existing placeholder.
+    let Ok(target) = std::fs::read_link(&link) else {
+        return Some((key, "?".to_string(), ReceiptMarkers::default()));
+    };
+    // WO-314: keep the same display string used for policy matching.
+    let markers = ReceiptMarkers {
+        path_lossy: target.to_str().is_none(),
+        path_unlinked: target.as_os_str().as_bytes().ends_with(b" (deleted)"),
+        ..ReceiptMarkers::default()
+    };
+    Some((key, target.to_string_lossy().into_owned(), markers))
 }
 
 /// WO-188@v1: the only two response values the encoder can emit.
@@ -762,6 +776,56 @@ fn respond(
     }
 }
 
+// WO-314: preserve the original intent in receipts for undelivered responses.
+fn response_failure_reason(verdict: &str, source: &str) -> String {
+    // WO-314: plain unprotected opens have no policy source label.
+    let source = if source.is_empty() { "none" } else { source };
+    format!("intended {verdict} ({source}); fanotify response failed; gate teardown")
+}
+
+// WO-314: enqueue inline receipts only after the kernel response attempt has completed.
+fn respond_and_record(
+    fan_fd: RawFd,
+    event_fd: RawFd,
+    log: &mut ReceiptLog,
+    mut receipt: Receipt<'_>,
+    markers: ReceiptMarkers,
+    file_only: bool,
+) -> std::io::Result<()> {
+    // WO-314: the receipt starts with the policy intent and is finalized after responding.
+    let requested_allow = receipt.decision == Decision::Allow;
+    // WO-314: preserve the original response error for fatal teardown after recording it.
+    let result = respond(fan_fd, event_fd, requested_allow, log);
+    match &result {
+        Ok(false) if requested_allow => {
+            // WO-314: a successful DENY retry supersedes the original ALLOW.
+            receipt.decision = Decision::Deny;
+            receipt.reason = "fanotify allow response failed; denied on retry";
+        }
+        Err(_) => {
+            // WO-314: keep the fail-closed human line and report absent delivery in JSON.
+            let reason = response_failure_reason(
+                if requested_allow { "allow" } else { "deny" },
+                receipt.source,
+            );
+            log.record_open(
+                &Receipt {
+                    decision: Decision::Unanswered,
+                    source: "response-fail",
+                    reason: &reason,
+                    ..receipt
+                },
+                markers,
+                file_only,
+            );
+            return result.map(|_| ());
+        }
+        Ok(_) => {}
+    }
+    log.record_open(&receipt, markers, file_only);
+    Ok(())
+}
+
 /// WO-154: the consent worker. Owns the decider, and for each deferred
 /// protected open decides (blocking — this is the whole point: the block is
 /// here, off the permission loop), answers it, closes its event fd, and records
@@ -842,47 +906,137 @@ fn answer_deferred(
     } else {
         FanDecision::Deny
     };
-    let (actual, response_reason) = match write_response(fan_fd, d.event_fd, requested) {
+    // WO-314: distinguish an accepted DENY from a response that never reached the kernel.
+    let actual = match write_response(fan_fd, d.event_fd, requested) {
         Ok(actual) => {
             if actual != requested {
                 log.warn("fanotify ALLOW write failed; deferred event denied on retry");
             }
-            (actual, None)
+            Some(actual)
         }
         Err(e) => {
             log.warn(&format!("failed to write fanotify response: {e}"));
             response_write_failed.store(true, Ordering::SeqCst);
-            (
-                FanDecision::Deny,
-                Some("fanotify response failed; gate teardown"),
-            )
+            None
         }
     };
     // WO-188@v1: retain a failed event fd through group teardown after reap_tree;
     // reusing its number could make a later ALLOW answer this still-held open.
-    if response_reason.is_none() {
+    // WO-314: only an accepted response releases the event fd for immediate closure.
+    if actual.is_some() {
         unsafe {
             libc::close(d.event_fd);
         }
     }
-    log.record(&Receipt {
-        pid: d.pid,
-        dev: d.key.dev,
-        ino: d.key.ino,
-        // WO-188@v1: report the accepted response, not an ALLOW rejected by the kernel.
-        decision: if actual.allows() {
-            Decision::Allow
-        } else {
-            Decision::Deny
+    // WO-314: attribute an undelivered verdict to response failure and retain the consent source in its reason.
+    let original_source = source_str(source);
+    // WO-314: allocate the diagnostic only when both writes were rejected.
+    let failure_reason;
+    // WO-314: distinguish fallback DENY from the original consent verdict.
+    let (reason, source) = match actual {
+        None => {
+            failure_reason = response_failure_reason(verdict.as_str(), original_source);
+            (failure_reason.as_str(), "response-fail")
+        }
+        Some(actual) if actual != requested => (
+            "fanotify allow response failed; denied on retry",
+            original_source,
+        ),
+        Some(_) => (verdict_reason(verdict), original_source),
+    };
+    // WO-314: enqueue the finalized outcome together with the event-time markers.
+    log.record(
+        &Receipt {
+            pid: d.pid,
+            dev: d.key.dev,
+            ino: d.key.ino,
+            // WO-188@v1: report the accepted response, not an ALLOW rejected by the kernel.
+            // WO-314: leave the JSON decision empty when neither write succeeded.
+            decision: match actual {
+                Some(FanDecision::Allow) => Decision::Allow,
+                Some(FanDecision::Deny) => Decision::Deny,
+                None => Decision::Unanswered,
+            },
+            path: &d.req.path,
+            ancestry: &d.req.ancestry,
+            // WO-188@v1: identify failed delivery separately from an operator verdict.
+            reason,
+            source,
+            would_deny: false,
         },
-        path: &d.req.path,
-        ancestry: &d.req.ancestry,
-        // WO-188@v1: identify failed delivery separately from an operator verdict.
-        reason: response_reason.unwrap_or_else(|| verdict_reason(verdict)),
-        source: source_str(source),
-        would_deny: false,
-    });
+        d.markers,
+    );
     OUTSTANDING_DEFERRED.fetch_sub(1, Ordering::SeqCst);
+}
+
+// WO-314: exercise both injected response failures and the deferred receipt without fanotify privileges.
+#[cfg(all(test, feature = "fault-injection"))]
+#[test]
+fn deferred_response_failure_preserves_operator_intent() {
+    use std::os::fd::AsRawFd;
+
+    // WO-314: use a writable sink so skipping the fault injection would accept the response.
+    let sink = std::fs::File::options()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    // WO-314: isolate the receipt so the test can inspect the log after its writer drains.
+    let dir = std::env::temp_dir().join(format!(
+        "bulwark-wo314-response-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    // WO-314: feed the real receipt sink rather than testing a separately constructed JSON record.
+    let path = dir.join("receipt.jsonl");
+    // WO-314: the deferred worker must still signal that a persistent failure is fatal.
+    let failed = AtomicBool::new(false);
+    {
+        // WO-314: flush the receipt before reading it from this unprivileged fixture.
+        let log = ReceiptLog::new(Some(&path)).unwrap();
+        // WO-314: use the production fault counter and reserve the worker's accounting slot.
+        TEST_RESPONSE_WRITE_FAILURES.store(2, Ordering::SeqCst);
+        OUTSTANDING_DEFERRED.fetch_add(1, Ordering::SeqCst);
+        // WO-314: use a synthetic event fd because no kernel event is needed for injected failures.
+        let key = InodeKey { dev: 1, ino: 2 };
+        answer_deferred(
+            sink.as_raw_fd(),
+            &log.sink(),
+            DeferredConsent {
+                event_fd: -1,
+                pid: 42,
+                key,
+                req: ConsentRequest {
+                    pid: 42,
+                    key,
+                    path: "/test".into(),
+                    ancestry: "test(42)".into(),
+                    reason: "protected".into(),
+                },
+                markers: ReceiptMarkers::default(),
+                arrival: Instant::now(),
+            },
+            Verdict::Deny,
+            Source::Operator,
+            &failed,
+        );
+    }
+    // WO-314: read production output and clean up before checking the mutation-sensitive assertions.
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(TEST_RESPONSE_WRITE_FAILURES.swap(0, Ordering::SeqCst), 0);
+    assert!(failed.load(Ordering::SeqCst));
+    // WO-314: the deferred receipt must precede the sink's completion summary.
+    let receipt: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+    assert_eq!(receipt["source"], "response-fail");
+    assert_eq!(receipt.get("decision"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        receipt["reason"],
+        "intended deny (operator); fanotify response failed; gate teardown"
+    );
 }
 
 /// Core permission-event loop. Reads events, decides, responds, and returns the
@@ -1125,10 +1279,14 @@ fn drain_and_deny(fan: &FanFd, buf: &mut [u8], log: &mut ReceiptLog) -> Result<u
                 break;
             }
             if meta.mask & libc::FAN_OPEN_PERM != 0 && meta.fd >= 0 {
-                // Record a receipt for the shutdown-deny, then deny.
-                if let Some((key, path)) = inode_of_fd(meta.fd) {
-                    let chain = proctree::ancestry(meta.pid, ANCESTRY_MAX_DEPTH);
-                    log.record(&Receipt {
+                // WO-314: respond before recording shutdown denial and carry the original path markers.
+                if let Some((key, path, mut markers)) = inode_of_fd(meta.fd) {
+                    // WO-314: distinguish a capped chain from an ancestry walk that reached its end.
+                    let (chain, truncated) = proctree::ancestry(meta.pid, ANCESTRY_MAX_DEPTH);
+                    markers.ancestry_truncated = truncated;
+                    // WO-188@v1: on failure, retain this fd through group teardown after
+                    // reap_tree, exactly as for live events; do not permit fd reuse.
+                    let receipt = Receipt {
                         pid: meta.pid,
                         dev: key.dev,
                         ino: key.ino,
@@ -1138,11 +1296,13 @@ fn drain_and_deny(fan: &FanFd, buf: &mut [u8], log: &mut ReceiptLog) -> Result<u
                         reason: "denied on supervisor shutdown",
                         source: "shutdown",
                         would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-                    });
+                    };
+                    // WO-314: finalize the receipt only after the kernel response attempt.
+                    respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
+                } else {
+                    // WO-314: preserve the response when shutdown cannot identify the event inode.
+                    respond(fan.fd, meta.fd, false, log)?;
                 }
-                // WO-188@v1: on failure, retain this fd through group teardown after
-                // reap_tree, exactly as for live events; do not permit fd reuse.
-                respond(fan.fd, meta.fd, false, log)?;
                 denied += 1;
             }
             if meta.fd >= 0 {
@@ -1288,7 +1448,8 @@ fn decide(
         return Ok(false);
     }
 
-    let chain = proctree::ancestry(pid, ANCESTRY_MAX_DEPTH);
+    // WO-314: capture the rendered ancestry and its depth limit separately.
+    let (chain, ancestry_truncated) = proctree::ancestry(pid, ANCESTRY_MAX_DEPTH);
     let ancestry = proctree::render(&chain);
 
     // The open is in-tree, so we MUST be able to name the inode we are judging.
@@ -1301,34 +1462,41 @@ fn decide(
     // turned into a spurious deny. The disposition is computed by the pure
     // `in_tree_open` so the fail-closed contract is unit-testable.
     let resolved = inode_of_fd(meta.fd);
-    let (key, path) = match in_tree_open(resolved.is_some()) {
+    // WO-314: thread path fidelity from inode resolution into permission receipts.
+    let (key, path, mut markers) = match in_tree_open(resolved.is_some()) {
         InTreeOpen::Judge => resolved.expect("Judge disposition implies the inode resolved"),
         // WO-240@v1: watch never denies; it records that `run` would have denied here.
         InTreeOpen::DenyUnknownInode if matches!(mode, GateMode::Watch { .. }) => {
-            let answered_allow = respond(fan.fd, meta.fd, true, log)?;
-            log.record(&Receipt {
+            // WO-314: record the response outcome even when the event inode could not be statted.
+            let receipt = Receipt {
                 pid,
                 dev: 0,
                 ino: 0,
-                decision: if answered_allow {
-                    Decision::Allow
-                } else {
-                    Decision::Deny
-                },
+                decision: Decision::Allow,
                 path: "?",
                 ancestry: &ancestry,
-                reason: if answered_allow {
-                    "watch: cannot stat event fd (inode unknown); run would deny"
-                } else {
-                    "fanotify allow response failed; denied on retry"
-                },
+                reason: "watch: cannot stat event fd (inode unknown); run would deny",
                 source: "watch",
                 would_deny: true,
-            });
+            };
+            // WO-314: finalize the receipt only after the kernel response attempt.
+            respond_and_record(
+                fan.fd,
+                meta.fd,
+                log,
+                receipt,
+                ReceiptMarkers {
+                    ancestry_truncated,
+                    ..ReceiptMarkers::default()
+                },
+                false,
+            )?;
             return Ok(false);
         }
         InTreeOpen::DenyUnknownInode => {
-            log.record(&Receipt {
+            // WO-188@v1: inability to deliver DENY cannot become a successful decision.
+            // WO-314: record the unknown-inode denial after attempting delivery.
+            let receipt = Receipt {
                 pid,
                 dev: 0,
                 ino: 0,
@@ -1338,16 +1506,28 @@ fn decide(
                 reason: "in-tree open denied: cannot stat event fd (inode unknown)",
                 source: "fstat-fail",
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-            });
-            // WO-188@v1: inability to deliver DENY cannot become a successful decision.
-            respond(fan.fd, meta.fd, false, log)?;
+            };
+            // WO-314: finalize the receipt only after the kernel response attempt.
+            respond_and_record(
+                fan.fd,
+                meta.fd,
+                log,
+                receipt,
+                ReceiptMarkers {
+                    ancestry_truncated,
+                    ..ReceiptMarkers::default()
+                },
+                false,
+            )?;
             return Ok(false);
         }
     };
+    // WO-314: join the ancestry marker with the independent path markers.
+    markers.ancestry_truncated = ancestry_truncated;
 
     match mode {
         GateMode::DenyList { protected } => decide_denylist(
-            fan, meta, pid, key, &path, &ancestry, protected, log, consent_tx,
+            fan, meta, pid, key, &path, &ancestry, markers, protected, log, consent_tx,
         ),
         GateMode::AllowList { allow } => {
             // Default-deny: allow iff the base set matches the path, OR a grant
@@ -1358,13 +1538,13 @@ fn decide(
             let opened_gen = crate::allowlist::fs_generation_fd(meta.fd);
             let allowed = allow.allows_open(&path, &key, opened_gen);
             // WO-188@v1: a failed ALLOW may be replaced by a successful DENY retry.
-            let answered_allow = respond(fan.fd, meta.fd, allowed, log)?;
-            log.record(&Receipt {
+            // WO-314: retain allow-list attribution and markers for the kernel response.
+            let receipt = Receipt {
                 pid,
                 dev: key.dev,
                 ino: key.ino,
                 // WO-188@v1: receipts must reflect the response actually delivered.
-                decision: if answered_allow {
+                decision: if allowed {
                     Decision::Allow
                 } else {
                     Decision::Deny
@@ -1372,48 +1552,41 @@ fn decide(
                 path: &path,
                 ancestry: &ancestry,
                 // WO-188@v1: distinguish a rejected ALLOW from a policy denial.
-                reason: if allowed && !answered_allow {
-                    "fanotify allow response failed; denied on retry"
-                } else if allowed {
+                reason: if allowed {
                     "allowlist match"
                 } else {
                     "not in allowlist (default deny)"
                 },
                 source: "allowlist",
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-            });
+            };
+            // WO-314: finalize the receipt only after the kernel response attempt.
+            respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
             // WO-188@v1: only delivered inline responses permit closing the event fd.
             Ok(false)
         }
         // WO-240@v1: shadow mode answers ALLOW inline; no consent worker is involved.
         GateMode::Watch { protected } => {
             let would_deny = protected.protects(&key, &path);
-            let answered_allow = respond(fan.fd, meta.fd, true, log)?;
+            // WO-240@v1: echo only would-deny opens; every open stays in the file.
+            // WO-314: finalize the watch receipt after the response, including retry and failure.
             let receipt = Receipt {
                 pid,
                 dev: key.dev,
                 ino: key.ino,
-                decision: if answered_allow {
-                    Decision::Allow
-                } else {
-                    Decision::Deny
-                },
+                decision: Decision::Allow,
                 path: &path,
                 ancestry: &ancestry,
-                reason: match (answered_allow, would_deny) {
-                    (false, _) => "fanotify allow response failed; denied on retry",
-                    (true, true) => "watch: protected inode; run would deny",
-                    (true, false) => "watch: not protected",
+                reason: if would_deny {
+                    "watch: protected inode; run would deny"
+                } else {
+                    "watch: not protected"
                 },
                 source: "watch",
                 would_deny,
             };
-            // WO-240@v1: echo only would-deny opens; every open stays in the file.
-            if would_deny {
-                log.record(&receipt);
-            } else {
-                log.record_file_only(&receipt);
-            }
+            // WO-314: finalize the receipt only after the kernel response attempt.
+            respond_and_record(fan.fd, meta.fd, log, receipt, markers, !would_deny)?;
             Ok(false)
         }
     }
@@ -1425,6 +1598,7 @@ fn decide(
 #[allow(clippy::too_many_arguments)]
 // WO-154@v1: defer protected deny-list opens to the consent worker.
 // WO-188@v1: propagate a persistent response failure instead of holding the opener.
+// WO-314: pass event-time markers through inline and deferred deny-list paths.
 fn decide_denylist(
     fan: &FanFd,
     meta: &libc::fanotify_event_metadata,
@@ -1432,6 +1606,8 @@ fn decide_denylist(
     key: InodeKey,
     path: &str,
     ancestry: &str,
+    // WO-314: carry path and ancestry fidelity alongside the rendered strings.
+    markers: ReceiptMarkers,
     protected: &ProtectedSet,
     log: &mut ReceiptLog,
     consent_tx: Option<&mpsc::SyncSender<DeferredConsent>>,
@@ -1442,28 +1618,22 @@ fn decide_denylist(
     // nested or post-launch file under a protected directory is still denied.
     if !protected.protects(&key, path) {
         // WO-188@v1: delivery, not the requested verdict, determines the receipt.
-        let answered_allow = respond(fan.fd, meta.fd, true, log)?;
-        log.record(&Receipt {
+        // WO-314: record delivery failures for unprotected in-tree opens as well.
+        let receipt = Receipt {
             pid,
             dev: key.dev,
             ino: key.ino,
             // WO-188@v1: a successful DENY retry must not be logged as an ALLOW.
-            decision: if answered_allow {
-                Decision::Allow
-            } else {
-                Decision::Deny
-            },
+            decision: Decision::Allow,
             path,
             ancestry,
             // WO-188@v1: name a response fallback rather than claiming a policy denial.
-            reason: if answered_allow {
-                "not protected"
-            } else {
-                "fanotify allow response failed; denied on retry"
-            },
+            reason: "not protected",
             source: "",
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-        });
+        };
+        // WO-314: finalize the receipt only after the kernel response attempt.
+        respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
         // WO-188@v1: close the inline event only after a delivered response.
         return Ok(false);
     }
@@ -1473,7 +1643,9 @@ fn decide_denylist(
     // down — answer DENY inline rather than defer (the loop keeps enforcing, so
     // a held open is never released as allowed).
     if draining() {
-        log.record(&Receipt {
+        // WO-188@v1: teardown still requires a delivered DENY or a fatal error.
+        // WO-314: record this inline denial only after attempting the kernel response.
+        let receipt = Receipt {
             pid,
             dev: key.dev,
             ino: key.ino,
@@ -1483,9 +1655,9 @@ fn decide_denylist(
             reason: "denied on supervisor teardown",
             source: "shutdown",
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-        });
-        // WO-188@v1: teardown still requires a delivered DENY or a fatal error.
-        respond(fan.fd, meta.fd, false, log)?;
+        };
+        // WO-314: finalize the receipt only after the kernel response attempt.
+        respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
         return Ok(false);
     }
 
@@ -1494,8 +1666,10 @@ fn decide_denylist(
     // loop — and therefore no prompt delays an unrelated open host-wide. The
     // queue is bounded: when it is full the open is denied immediately instead
     // of holding an unbounded number of event fds.
+    // WO-314: keep event-time markers until the deferred response is known.
     let d = DeferredConsent {
         event_fd: meta.fd,
+        markers,
         req: ConsentRequest {
             pid,
             key,
@@ -1523,7 +1697,9 @@ fn decide_denylist(
                     mpsc::TrySendError::Full(_) => "consent queue full",
                     mpsc::TrySendError::Disconnected(_) => "consent worker unavailable",
                 };
-                log.record(&Receipt {
+                // WO-188@v1: queue refusal must not conceal a failed inline DENY.
+                // WO-314: record this inline denial only after attempting the kernel response.
+                let receipt = Receipt {
                     pid,
                     dev: key.dev,
                     ino: key.ino,
@@ -1533,15 +1709,17 @@ fn decide_denylist(
                     reason,
                     source: Source::Static.as_str(),
                     would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-                });
-                // WO-188@v1: queue refusal must not conceal a failed inline DENY.
-                respond(fan.fd, meta.fd, false, log)?;
+                };
+                // WO-314: finalize the receipt only after the kernel response attempt.
+                respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
                 Ok(false)
             }
         },
         None => {
             // No consent channel (defensive): fail closed inline.
-            log.record(&Receipt {
+            // WO-188@v1: a missing provider still requires delivery or fatal teardown.
+            // WO-314: record this inline denial only after attempting the kernel response.
+            let receipt = Receipt {
                 pid,
                 dev: key.dev,
                 ino: key.ino,
@@ -1551,9 +1729,9 @@ fn decide_denylist(
                 reason: "consent worker unavailable",
                 source: Source::Static.as_str(),
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
-            });
-            // WO-188@v1: a missing provider still requires delivery or fatal teardown.
-            respond(fan.fd, meta.fd, false, log)?;
+            };
+            // WO-314: finalize the receipt only after the kernel response attempt.
+            respond_and_record(fan.fd, meta.fd, log, receipt, markers, false)?;
             Ok(false)
         }
     }
