@@ -411,9 +411,13 @@ fn prepare_socket_dir(dir: &Path) -> Result<PreparedDir> {
 /// root-owned runtime dir. Ensure it exists 0711 root-owned, or refuse if it
 /// is a foreign node (a symlink, another owner, or group/other-writable).
 /// No-op for any other parent (explicit `--consent-socket`, or a non-root run).
+// WO-307: let the engine create the macOS runtime directory through the existing root-owned setup.
 fn ensure_root_parent(parent: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let is_runtime = parent == Path::new("/run/bulwark") || parent == Path::new("/var/run/bulwark");
+    // WO-307: recognize the safe macOS default while preserving the existing runtime paths.
+    let is_runtime = parent == Path::new("/run/bulwark")
+        || parent == Path::new("/var/run/bulwark")
+        || (cfg!(target_os = "macos") && parent == Path::new(crate::MACOS_CONSENT_RUNTIME_DIR));
     if !is_runtime {
         return Ok(());
     }
@@ -1217,6 +1221,55 @@ fn prompt_verdict() -> Result<Verdict> {
 mod tests {
     use super::*;
     use crate::protect::InodeKey;
+
+    // WO-307: pin the macOS root default used by the supervisor and the client.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_consent_socket_uses_private_var() {
+        assert_eq!(
+            crate::runtime_consent_socket(),
+            Path::new("/private/var/bulwark/consent.sock")
+        );
+    }
+
+    // WO-307: bind must still refuse a non-sticky parent with only group write enabled.
+    #[test]
+    fn bind_refuses_a_group_writable_non_sticky_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // WO-307: keep the fixture unique and short enough for macOS sun_path.
+        let parent = PathBuf::from(format!(
+            "/tmp/bw-grp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&parent).unwrap();
+        // WO-307: remove the fixture even when bind violates the expected refusal.
+        let _cleanup = TestPathCleanup::directory(&parent);
+        // WO-307: force group write without other write or sticky, regardless of umask.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        // WO-307: exercise the parent check through the engine's normal bind path.
+        let error = match SocketProvider::bind(
+            &parent.join("consent.sock"),
+            i32::MAX,
+            Duration::from_millis(1),
+        ) {
+            Ok(_) => panic!("a group-writable non-sticky parent must be refused"),
+            Err(error) => error,
+        };
+        // WO-307: resolve /tmp aliases so the diagnostic identifies this exact component.
+        let canonical_parent = parent.canonicalize().unwrap();
+        assert!(
+            format!("{error:#}").contains(&format!(
+                "component {} is not a directory owned by root or uid",
+                canonical_parent.display()
+            )),
+            "{error:#}"
+        );
+    }
 
     // WO-157@v1: remove test-owned filesystem fixtures on success and unwinding.
     struct TestPathCleanup {

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+<!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
+- The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
+
 ### Changed
 <!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->
 - Remote-consent tests assert the first protected read was denied (non-zero exit, kernel denial text, and a `decision:deny` receipt for the protected inode stamped strictly earlier than the relay's `allow-session` grant) and that the cache-allow receipt is not earlier than that grant, so premature cache authorization or an allow-everything remote gate fails. The SSH deploy tests assert that the local operator received the prompt-lane consent prompt for the protected file on stderr before the grant, that pre-grant reads stay denied, and that the relayed allow decision and post-grant read occur only after the grant (the SSH path writes no receipts file).
