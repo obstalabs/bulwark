@@ -10,6 +10,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-315: keep privileged SSH receipts in trusted engine state. --> Root `bulwark ssh` dispatches default to the engine state directory, so a preserved user home or XDG state directory no longer blocks dispatch.
 - <!-- WO-325: record the default receipts path for audited root launches. --> With `audit = true` and no `--receipts`, root `bulwark launch` writes `launch-<timestamp-ms>-<pid>.jsonl` under `/var/lib/bulwark/watch` on Linux and `/private/var/lib/bulwark/watch` on macOS, and prints the path at startup.
 - <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.
+<!-- WO-325: record the corrected launch help text. -->
+- `bulwark launch --help` names the Linux and macOS default receipts directories for root launches.
+<!-- WO-321: record the reconciled read-boundary statements. -->
+- Boundary statements corrected against the code: delegation, directory coverage per platform, how tree membership is decided, the fail-closed macOS exception, how `--hardened` relates to the gate, and which mode needs root.
+<!-- WO-308: record the corrected macOS consent text. -->
+- The docs now say macOS `--consent socket` asks at startup, once for each file and directory the protected paths resolve to, and never mid-run, instead of saying it is unavailable.
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
 - <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.

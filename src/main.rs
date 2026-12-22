@@ -487,9 +487,11 @@ enum Cmd {
 
         // WO-325: document where audited launches write when no file is supplied.
         /// Append per-decision receipts to this file as JSON lines. With
-        /// `audit = true` and no file specified, Linux root launches write
-        /// `/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl` and print
-        /// the path at startup. Other launches default to `bulwark-audit.jsonl`.
+        /// `audit = true` and no file specified, a default is used and printed at
+        /// startup: root launches write
+        /// `/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl` on Linux
+        /// (under `/private/var/lib/bulwark/watch/` on macOS), other launches
+        /// `bulwark-audit.jsonl`.
         #[arg(long = "receipts", value_name = "FILE")]
         receipts: Option<PathBuf>,
 

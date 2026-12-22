@@ -9,12 +9,14 @@ metadata: {"requires":{"bins":["bulwark"]},"platform":["linux","macos"]}
 
 A read gate for AI agent process trees. Launch an agent under Bulwark; when any
 process in its tree opens a protected file, the kernel pauses the open and
-Bulwark decides — deny, or on Linux ask a human off-band — before a single byte
+Bulwark decides — deny, or ask a human off-band (on Linux at each open, on macOS
+at startup, once for each file and directory the protected paths resolve to) — before a single byte
 reaches the agent. Decisions are by inode, so a rename or symlink to a protected
 file is still gated. Linux (fanotify / Landlock) and macOS (Endpoint Security);
-requires root. The macOS edge needs the Endpoint Security entitlement, signing,
+the gate requires root (Linux `--hardened` does not). The macOS edge needs the Endpoint Security entitlement, signing,
 notarization, stapling, and Full Disk Access for the launching terminal. macOS
-denies protected opens by default and has no live, mid-run operator allow grants.
+denies protected opens by default and has no live, mid-run operator allow grants;
+`--consent socket` there collects verdicts before the agent runs.
 
 **This tool is agent-operable on purpose.** An orchestrator agent dispatching a
 sub-agent onto a sensitive host uses Bulwark to clamp what that sub-agent can
@@ -90,7 +92,7 @@ process tree are denied at the kernel (EPERM) before any bytes reach the reader.
 **Flags:**
 - `--protect <PATH>` — protect a path by inode (repeatable)
 - `--profile <NAME>` / `--policy <FILE>` — use a built-in profile or a `Bulwark.toml`
-- `--consent <static|socket|remote>` — deny by default; mid-run operator grants on Linux
+- `--consent <static|socket|remote>` — deny by default; operator grants mid-run on Linux (`socket`, `remote`), at startup on macOS (`socket` only; `remote` is Linux only)
 - `--deny-all` `--allow <GLOB>` — default-deny allowlist mode (CI/dispatch)
 - `--hardened` — enforce the allowlist as a Linux Landlock floor (crash-safe)
 - `--receipts <FILE>` — append one JSON-line receipt per decision; its directory and every ancestor must be root-owned and not group/other-writable (sticky ancestors excepted, never the file's own directory), or nothing is run. The file is root-only: read it with `sudo`
@@ -204,8 +206,10 @@ consent socket of a running `bulwark run --consent socket`.
   credentials, or network exfiltration. Pair it with an egress control.
 - **Does not store or redact content.** It stops the open; it does not persist or
   scrub bytes already read.
-- **Does not monitor a process it did not launch**, or a file descriptor opened
-  before the gate was installed.
+- **Does not monitor a process it did not launch** (except that a macOS deny-list
+  run also denies a protected file to a process whose ancestry cannot be read or is
+  more than 16 parents deep), or a
+  file descriptor opened before the gate was installed.
 - **Does not execute on Windows.** Linux and macOS are supported, with the macOS
   constraints above.
 - **Does not own the host's trust.** It reduces what an *agent* can access; the
@@ -223,7 +227,7 @@ consent socket of a running `bulwark run --consent socket`.
 
 ## Failure Modes
 
-- **The tree is reaped on hard supervisor death.** If `bulwark run` is `SIGKILL`ed
+- **The tree is reaped on hard supervisor death (Linux only).** If `bulwark run` is `SIGKILL`ed
   or crashes, a watcher process kills the run's cgroup (`cgroup.kill`, or a
   `cgroup.freeze` + per-process `SIGKILL` sweep where `cgroup.kill` is absent) so
   the agent cannot outlive the gate; the native mode refuses to start on a host
@@ -231,11 +235,13 @@ consent socket of a running `bulwark run --consent socket`.
   use `--hardened` (Landlock) where this matters — it removes the supervisor from
   the critical path entirely.
 - **Unclean restart / object drift → tainted mode.** After an unclean exit or a
-  protected file changing identity, the next run denies protected reads until an
-  operator runs `bulwark reset`. Distrust a run that printed `INTEGRITY TAINTED`
+  protected file changing identity, the next run denies protected reads by default
+  until an operator runs `bulwark reset` (in socket mode an operator can still grant
+  them afresh). Distrust a run that printed `INTEGRITY TAINTED`
   until it is acknowledged.
-- **Not root → cannot enforce.** On Linux, missing `CAP_SYS_ADMIN` makes `run`
-  error at setup rather than run ungated. macOS requires root and the ES setup
+- **Not root → the gate cannot enforce.** On Linux, missing `CAP_SYS_ADMIN` makes `run`
+  error at setup rather than run ungated; only `--hardened` (Landlock, no consent or
+  receipts) launches without it. macOS requires root and the ES setup
   above. Check with `bulwark doctor` first.
 
 ## Parsing examples

@@ -73,20 +73,23 @@ sudo bulwark run --protect <path> -- <agent>
       └─ each open() by the tree → edge answers allow/deny by inode → kernel proceeds
 ```
 
-- **Which process gets gated is decided by ancestry, not by FDA.** The edge reads the
-  opening process's PID from the kernel **audit token** and walks its parent chain up to
-  the supervised root; only the supervised tree is judged. So FDA is what lets the *gate*
+- **Which process gets gated is decided by membership, not by FDA.** The edge reads the
+  opening process's PID from the kernel **audit token** and checks it against the set of
+  supervised PIDs it tracks from fork/exec/exit events (a parent-chain walk is the
+  fallback); the supervised tree is what is judged (in a deny-list run, a process
+  whose ancestry cannot be read, or is more than 16 parents deep, is denied too). So FDA is what lets the *gate*
   exist — it is not what confines the agent. A supervised child (even a deep grandchild)
-  inheriting FDA is still gated, because membership is by ancestry, which the process
+  inheriting FDA is still gated, because membership is by process, which the process
   cannot forge. (See [docs/containment-boundaries.md](containment-boundaries.md).)
 - **No system extension is installed.** The gate is a normal (privileged) process.
   Recovery is just `sudo pkill bulwark_es_gate` — there is no OS state to clean up.
 - **Crash posture (honest):** if the ES edge dies mid-run, the kernel releases its
-  AUTH_OPEN subscription and opens are allowed in the brief window before the
-  supervisor reaps the tree — macOS has no Landlock-style floor, so unlike Linux
-  `--hardened`, a killed gate fails *open*. The agent cannot trigger this itself:
+  AUTH_OPEN subscription and opens are allowed. The supervisor then kills only the
+  main agent process; its descendants can keep running ungated. macOS has no
+  Landlock-style floor, so unlike Linux `--hardened`, a killed gate fails *open*.
+  The agent cannot trigger this itself:
   by default it runs unprivileged (dropped to the invoking user) and cannot kill the
-  root edge; only an *external* root process can race that window. See
+  root edge; only an *external* root process can do this. See
   [docs/macos.md](macos.md) for the full crash-posture discussion.
 
 ## Common problems → what they mean

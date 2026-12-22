@@ -69,11 +69,10 @@ The macOS gate is **not crash-safe** the way Linux `--hardened` mode is. On Linu
 process itself — if the supervisor dies, the restriction remains. **macOS has no
 Landlock analog.** If the Endpoint Security edge dies (crash, kill, panic), the
 kernel releases its `AUTH_OPEN` subscription and, for a brief window before the
-supervisor reaps the tree, opens by the agent are **allowed** (the kernel
+supervisor acts, opens by the agent are **allowed** (the kernel
 default-allows when no ES client is subscribed). The supervisor watches the edge
-and SIGKILLs the supervised tree the instant it sees the edge exit, but that
-detection is not instantaneous, so a determined external killer can race that
-window.
+and, when it sees the edge exit, SIGKILLs **only the main agent process**. Its
+descendants are not killed and can keep running ungated.
 
 **What is closed: the agent cannot trigger this itself.** By default a would-be-root
 agent is dropped to the invoking user (see below), and an unprivileged agent
@@ -104,12 +103,9 @@ load that code into the launch before the floor applies; unset the variable and 
   memory (not an agent-writable filesystem), so a re-rooted agent cannot rewrite tree
   membership the way a Linux root agent can rewrite its cgroup. For an untrusted macOS
   agent, do not place setuid-root binaries on its path.
-- **Off-band consent membership is by ancestry on macOS.** The consent socket refuses
-  an answerer that is part of the supervised tree; on Linux that test uses cgroup
-  membership (a double-forked orphan is still caught), but on macOS it currently uses
-  the process-ancestry walk, which a double-fork sheds. The Endpoint-Security
-  process-set analog of the Linux cgroup check is planned. Until it lands, prefer the
-  static deny-list path on macOS for adversarial agents rather than live consent.
+- **Consent is collected before the agent exists on macOS.** All socket verdicts are
+  gathered at startup, before the supervised process is created, so no member of the
+  tree is running while the socket is being answered.
 
 ## Build the CLI and ES edge
 
@@ -227,7 +223,8 @@ sudo <installed> run \
 
 The supervised read is denied and a receipt is appended. An unsupervised process
 reading the same file is unaffected because Bulwark only governs the tree it
-launches.
+launches (except a process whose ancestry cannot be read, or is more than 16
+parents deep, which is denied while the run is active).
 
 ```sh
 sudo <installed> audit /private/var/bulwark/receipts/run.jsonl
@@ -247,26 +244,25 @@ intentional and is documented here rather than hidden.**
 | | Linux (fanotify) | macOS (Endpoint Security) |
 |---|---|---|
 | Default (`--consent static`) | Protected inodes deny by default, no prompt. | **Same** — protected inodes deny by default, no prompt. (Proven on real hardware.) |
-| Live socket consent (`--consent socket`) | **Supported** — a running supervisor binds a Unix socket; you answer from another terminal with `bulwark consent --verdict <v>` while the agent runs. | **Not available** — `--consent socket` and `bulwark consent` return an error on macOS. |
-| Operator allow grants (`allow-once` / `allow-session`) | A live operator (or the session cache) can grant an allow for a protected inode mid-run. | **Not available yet.** macOS today is **deny-only** for protected inodes: there is no operator path to grant an allow (no live socket, no static-allow flag, no `Bulwark.toml` pre-allow). The edge *can* consume seeded allow verdicts, but nothing currently produces them on macOS. |
+| Live socket consent (`--consent socket`) | **Supported** — a running supervisor binds a Unix socket; you answer from another terminal with `bulwark consent --verdict <v>` while the agent runs. | **Supported, at startup** — the same socket and `bulwark consent --verdict <v>`, asked once for each file and directory the protected paths resolve to, before the agent runs; never mid-run. |
+| Operator allow grants (`allow-once` / `allow-session`) | A live operator (or the session cache) can grant an allow for a protected inode mid-run. | **At startup only.** `allow-once` is used up by the first open, clone or copy of that file (a grant on a directory covers the directory itself, not the files in it); `allow-session` lets every open, clone or copy of that file by the supervised tree pass. Exchanging its data with another file, or copying onto it, is denied whatever was granted. Anything not granted then stays denied for the whole run. An approval covers opening and copying a file, never cloning or copying a whole directory, and an attempt that is refused can still use up `allow-once`. |
 
-**Why macOS is deny-only today, and why a live loop is hard:** an Endpoint
-Security `AUTH_OPEN` handler must answer the kernel within a hard deadline or the
-kernel kills the client (and stalls every watched open until it dies). A live
-"wait for a human" prompt cannot satisfy that deadline. The macOS gate therefore
-needs a **decision/prompt split** — answer the kernel immediately (deny) and
-update an allow cache asynchronously — the same model the remote Linux gate uses.
-That split, plus an operator grant channel to drive it, is **future work**. Until
-it lands, the macOS gate provides:
+**Why macOS asks at startup and not mid-run:** an Endpoint Security `AUTH_OPEN`
+handler must answer the kernel within a hard deadline or the kernel kills the
+client (and stalls every watched open until it dies). A live "wait for a human"
+prompt cannot satisfy that deadline. The macOS gate therefore collects your
+verdicts first, hands them to the edge, and answers each open from memory.
 
-- **`--protect` deny-by-default** (the quickstart above) — proven, and
-- **default-deny `--deny-all --allow`** allow-list mode (below) — proven,
+```sh
+sudo <installed> run --consent socket --protect <file> -- <agent>
+# in a second terminal, once for each protected file and directory:
+sudo <installed> consent --verdict allow-session
+```
 
-but **not** mid-run operator allow grants for individual protected inodes.
-
-The verdict vocabulary (`allow-once`, `allow-session`, `deny`, `deny-forever`) is
-shared across platforms; on macOS only `deny` is currently reachable for the
-`--protect` path.
+It needs root, the signed gate and Full Disk Access, as above. The default-deny
+`--deny-all --allow` allow-list mode (below) takes no consent. The verdict
+vocabulary (`allow-once`, `allow-session`, `deny`, `deny-forever`) is shared across
+platforms.
 
 ## Default-deny allow-list run
 

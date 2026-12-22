@@ -13,15 +13,16 @@ Apple Silicon), not asserted.
 | Direct read by the supervised tree | **denied** | **denied** | **denied** | **denied** |
 | Symlink / rename / hardlink to a protected file | **denied** (by inode) | **denied** | **denied** | **denied** |
 | Bind-mount alias of a protected file | **denied** (`FAN_MARK_FILESYSTEM`) | **denied** | **denied** | **denied** |
-| Deep descendant (child of a child …) | **denied** | **denied** | **denied** | **denied** (PID ancestry) |
+| Deep descendant (child of a child …) | **denied** | **denied** | **denied** | **denied** (ES set-tracking) |
 | Deliberately-orphaned descendant (double-`fork()`, reparents to init) | **denied** (cgroup) | **denied** (cgroup) | **denied** | **denied** (ES set-tracking) |
 | Agent creating its own mount namespace (`unshare`) to escape | n/a | n/a | **blocked** (`no_new_privs`) | n/a |
 | Read delegated to a separate daemon (`docker run`) | **not gated** | **not gated** | **not gated** | **not gated** |
-| A process you did not launch under Bulwark | **not gated** | **not gated** | **not gated** | **not gated** |
+| A process you did not launch under Bulwark | **not gated** | **not gated** | **not gated** | **not gated** (deny-list: denied if its ancestry cannot be read or is more than 16 parents deep) |
 
 The container/unwrapped-process rows are the same fact, and they are the honest edge of
 the *design*: a process Bulwark did not launch, or work handed to a separate daemon, is
-outside the tree it governs. Everything *inside* the launched tree is gated — including a
+outside the tree it governs (the one exception is the macOS deny-list rule for unreadable or
+over-deep ancestry in the last row above). Everything *inside* the launched tree is gated — including a
 descendant that deliberately orphans itself, which is what the next section is about.
 
 ## Evasion coverage (tested on real hardware)
@@ -266,13 +267,14 @@ denies the agent's own attempts to escape via a new mount namespace. Use it for
 unattended/CI dispatch. It does **not** change the daemon-delegation boundary above —
 that is outside any process-tree control.
 
-## macOS: gated by process ancestry, not by Full Disk Access
+## macOS: gated by process membership, not by Full Disk Access
 
 A note because it is a common misreading: the macOS gate decides *which* process to
-govern by walking the **audit-token PID ancestry** up to the supervised root — a kernel
-fact the process cannot forge. Full Disk Access is what lets the *gate itself* exist
-(`es_new_client` requires it); a supervised child inheriting FDA is irrelevant, because
-membership is by ancestry, not by capability. Verified: a grandchild two levels deep,
+govern from the **set of supervised PIDs** it tracks from fork/exec/exit events (with a
+ppid walk as an additive fallback) — a kernel fact the process cannot forge. Full Disk
+Access is what lets the *gate itself* exist (`es_new_client` requires it); a supervised
+child inheriting FDA is irrelevant, because membership is by process, not by
+capability. Verified: a grandchild two levels deep,
 fully FDA-inheriting, is still denied. See
 [docs/macos-permissions.md](macos-permissions.md).
 
@@ -281,6 +283,7 @@ fully FDA-inheriting, is still denied. See
 Bulwark gates reads by a supervised process tree, by inode, at the kernel — including
 deep descendants, symlink/rename/hardlink, and bind-mount aliases. It does **not** gate
 reads a process performs outside that tree: a process you didn't launch under it, or work
-the agent delegates to a separate daemon such as `dockerd`. That edge is the principled
+the agent delegates to a separate daemon such as `dockerd` (on macOS a deny-list run also
+denies a process whose ancestry cannot be read or is more than 16 parents deep). That edge is the principled
 boundary of a process-scoped control, not a bypass — and the practical rule that follows
 is the standard one: don't hand a confined agent a root-equivalent socket.

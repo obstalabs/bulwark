@@ -98,7 +98,8 @@ so it shares the same boundary (see the project's security boundary notes):
 - A **hard kill** of the supervisor (`SIGKILL`, crash, OOM, power loss) while a
   read is held releases that one read as allowed — an inherent fanotify
   property. A graceful stop (`SIGTERM`) fails closed. For an ephemeral CI job
-  this window is small, but it is real; a crash-safe kernel floor is planned.
+  this window is small, but it is real. On Linux, `--hardened` is the crash-safe
+  kernel floor (no consent prompts, no receipts).
 - All filesystems present at launch are marked. A filesystem **mounted after**
   the agent starts is not covered.
 - A grant is a **launch-time snapshot of inodes**, not a live path rule. Files

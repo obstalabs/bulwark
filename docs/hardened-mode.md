@@ -43,16 +43,13 @@ binaries — even a `sudo` inside the agent is denied.
 ## How it composes with the rest of Bulwark
 
 A Landlock deny is **absolute** — Landlock has no userspace callback; it is a
-static kernel ruleset. So the layers do not conflict, they nest:
-
-- **Landlock (hardened mode) = the outer default-deny floor** — crash-safe, what
-  the agent may read at all.
-- **fanotify (the default gate) = an inner consent/audit layer** — interactive
-  prompts, receipts, dynamic decisions, operating only within what is allowed.
+static kernel ruleset. Hardened mode and the fanotify gate are alternatives, not
+layers: `--hardened` refuses `--protect`, runs no supervisor, and offers no consent
+prompts or receipts.
 
 For the CI / dispatch use case there is no human, so the static floor is the
 whole policy and hardened mode is the right tool. For interactive use where you
-want an operator prompt, the fanotify gate remains.
+want an operator prompt, use the fanotify gate instead.
 
 ## What hardened mode requires — and does not do
 

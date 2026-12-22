@@ -177,7 +177,7 @@ fails, and a botched drop refuses to exec rather than run the agent half-dropped
 - Honest scope: this closes the **agent-reachable** SIGKILL escape. It does **not**
   fix the inherent fanotify-on-crash residual itself (an external `kill -9 root` or
   a power loss still releases a held read) — that is what `--hardened` (the
-  kernel-enforced Landlock floor) closes. The two are complementary.
+  kernel-enforced Landlock floor) closes. They are separate modes.
 
 ### Zero setup: `--auto-worker-uid`
 
@@ -227,11 +227,11 @@ same floor as local `bulwark run --hardened`, applied by the remote kernel.
   fails up front with a clear message rather than silently running un-hardened.
 - **Non-interactive.** There is no consent prompt in hardened mode — the floor is
   static at launch. (Use the default `--protect` path when you want a human in the
-  loop.) `--worker-uid` does not combine with `--hardened` (the floor needs no
-  privilege drop — there is no supervisor to protect).
+  loop.) Over `bulwark ssh`, `--worker-uid` is not applied in hardened mode (a
+  local `bulwark run --hardened` does take it, to drop from root).
 
-Together: `--worker-uid` (the agent can't kill the gate) and `--hardened` (even if
-the gate dies, the kernel keeps denying) are the two halves of a crash-safe remote.
+These are two separate answers, not a combination: `--worker-uid` (gate mode) stops
+the agent from killing the gate, and `--hardened` runs no gate that could die.
 
 ## Gate delivery vs agent delivery
 
@@ -349,13 +349,17 @@ echoed probe, the armed window, the launcher's exit status, the keepalive
 options) only after the drain deadline. The first failure there is
 `remote tree outlived 25s from the fault`, with the surviving processes listed.
 
-`--hardened` has no supervisor and is out of scope here; its Landlock floor survives
-gate death regardless (above).
+`--hardened` has no supervisor and is out of scope here; its Landlock floor does not
+depend on a running gate (above).
 
 ## Honest limits (prototype-grade)
 
 This is the first slice of the remote tier, proven end-to-end. It is not yet the
 finished production trust channel:
+
+- Starting a second run on a host while another is still alive can print
+  `INTEGRITY TAINTED` although nothing is wrong: the first has not yet recorded
+  a clean shutdown. `bulwark reset`, once both have ended, clears it.
 
 <!-- WO-110: state the shipped refusal without claiming a privileged FIFO proof. -->
 <!-- WO-114: the refusal covers --auto. -->
@@ -382,8 +386,8 @@ finished production trust channel:
 - **Remote gate death** on the *default* (`--protect`) path has the fanotify
   fail-open residual (a hard kill while a read is held releases it as allowed);
   `--worker-uid` bounds it by stopping the agent from causing the kill. The
-  crash-safe answer is `--hardened` (above) — the Landlock floor survives gate
-  death entirely. Use `--hardened` for unattended dispatch where the worst case
+  crash-safe answer is `--hardened` (above) — the Landlock floor has no gate that
+  can die. Use `--hardened` for unattended dispatch where the worst case
   includes the gate dying at the wrong moment.
 
 Enforcement on the remote kernel, consent at the local operator, default-deny
