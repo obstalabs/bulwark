@@ -637,7 +637,9 @@ enum Cmd {
 
         // WO-315: choose a local sink for the dispatch record.
         /// Append a local dispatch receipt when either hivebus flag or
-        /// --worker-uid is set for a consent run. Defaults to
+        /// --worker-uid is set for a consent run. Defaults to ssh-<timestamp>-<pid>.jsonl
+        /// in /var/lib/bulwark/watch as root (/private/var/lib/bulwark/watch on macOS).
+        /// For other users, defaults to
         /// ${XDG_STATE_HOME:-$HOME/.local/state}/bulwark/ssh-receipts.jsonl.
         #[arg(long = "receipts", value_name = "FILE")]
         receipts: Option<PathBuf>,
@@ -2518,14 +2520,30 @@ fn wait_remote_gate_and_controls(
     }
 }
 
+// WO-315: distinguish the shared root default from paths picked by the caller or user environment.
+#[derive(Debug, PartialEq, Eq)]
+enum SshReceiptsPath {
+    // WO-315: an explicit sink takes precedence regardless of effective uid.
+    Explicit(PathBuf),
+    // WO-315: defer root state directory creation and naming to the shared helper.
+    RootDefault,
+    // WO-315: preserve the per-user filename and directory creation behavior.
+    UserDefault(PathBuf),
+}
+
 // WO-315: resolve the local destination without touching the filesystem.
 fn ssh_receipts_path(
+    euid: u32,
     explicit: Option<&Path>,
     xdg_state_home: Option<&Path>,
     home: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<SshReceiptsPath> {
     if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
+        return Ok(SshReceiptsPath::Explicit(path.to_path_buf()));
+    }
+    // WO-315: a privileged default must be independent of the caller's environment.
+    if euid == 0 {
+        return Ok(SshReceiptsPath::RootDefault);
     }
     // WO-315: treat an empty XDG_STATE_HOME like an unset variable.
     let state = match xdg_state_home.filter(|path| !path.as_os_str().is_empty()) {
@@ -2535,56 +2553,33 @@ fn ssh_receipts_path(
             .context("set XDG_STATE_HOME, HOME, or --receipts for SSH dispatch receipts")?
             .join(".local/state"),
     };
-    Ok(state.join("bulwark/ssh-receipts.jsonl"))
+    // WO-315: retain the existing per-user path bytes.
+    Ok(SshReceiptsPath::UserDefault(
+        state.join("bulwark/ssh-receipts.jsonl"),
+    ))
 }
 
 // WO-315: prepare the default directory and apply existing privileged receipt checks.
 fn prepare_ssh_receipts(explicit: Option<&Path>) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
+    // WO-315: use the same effective uid for selection and explicit-path validation.
+    let euid = unsafe { libc::geteuid() };
     // WO-315: only the default path may create parent directories.
-    let path = ssh_receipts_path(
+    match ssh_receipts_path(
+        euid,
         explicit,
         std::env::var_os("XDG_STATE_HOME").as_deref().map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
-    )?;
-    // WO-315: keep the same effective-uid boundary as local run receipts.
-    let privileged = unsafe { libc::geteuid() } == 0;
-    if explicit.is_none() {
-        // WO-315: the default always includes a bulwark directory.
-        let dir = path.parent().expect("default SSH receipts have a parent");
-        if privileged {
-            // WO-315: validate the existing prefix before creating any directories as root.
-            let absolute = if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                std::env::current_dir()?.join(dir)
-            };
-            // WO-315: find the nearest existing parent of the private state directory.
-            let existing = absolute
-                .ancestors()
-                .find(|ancestor| {
-                    !matches!(ancestor.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                })
-                .context("cannot locate an existing SSH receipts directory ancestor")?;
-            // WO-315: work from the validated prefix when creating missing descendants.
-            let mut checked = check_receipts_ancestors(existing, &mut 40, existing != absolute)?;
-            for component in absolute.strip_prefix(existing)?.components() {
-                checked.push(component);
-                // WO-315: check each new entry before descending through a sticky parent.
-                let created = std::fs::DirBuilder::new().mode(0o700).create(&checked);
-                match created {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("cannot create SSH receipts directory {}", checked.display())
-                        })
-                    }
-                }
-                check_receipts_dir(&checked, &checked.symlink_metadata()?, false)?;
-            }
-        } else {
+    )? {
+        // WO-315: explicit root sinks still require the full privileged check.
+        SshReceiptsPath::Explicit(path) if euid == 0 => check_run_receipts_path(&path),
+        SshReceiptsPath::Explicit(path) => Ok(path),
+        // WO-315: use the engine state directory and a distinct SSH filename prefix.
+        SshReceiptsPath::RootDefault => default_state_receipts("ssh"),
+        SshReceiptsPath::UserDefault(path) => {
+            // WO-315: the default always includes a bulwark directory.
+            let dir = path.parent().expect("default SSH receipts have a parent");
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -2592,12 +2587,9 @@ fn prepare_ssh_receipts(explicit: Option<&Path>) -> Result<PathBuf> {
                 .with_context(|| {
                     format!("cannot create SSH receipts directory {}", dir.display())
                 })?;
+            Ok(path)
         }
     }
-    if privileged {
-        return check_run_receipts_path(&path);
-    }
-    Ok(path)
 }
 
 // WO-9@v1: coordinate the remote gate and its prompt and verdict lanes.
@@ -4636,8 +4628,13 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
 
 // WO-240@v1: study evidence lives where the watched (non-root) uid cannot edit it.
 // WO-325: audited root launches share the existing Linux watch receipts directory.
-/// Root-owned directory for default `watch` and audited root `launch` receipts on Linux.
+// WO-315: use the same engine state hierarchy for root SSH dispatch receipts.
+#[cfg(not(target_os = "macos"))]
 const WATCH_RECEIPTS_DIR: &str = "/var/lib/bulwark/watch";
+
+// WO-315: use the real macOS state path under the root-owned /private/var hierarchy.
+#[cfg(target_os = "macos")]
+const WATCH_RECEIPTS_DIR: &str = "/private/var/lib/bulwark/watch";
 
 // WO-240@v1: refuse a receipts directory the watched agent could write: write
 // access to the directory is enough to unlink the root-owned receipts file, and
@@ -4773,23 +4770,45 @@ fn check_receipts_ancestors(
 
 // WO-240@v1: the default receipts directory passes the same check as a supplied one.
 // WO-325: share directory creation and validation while giving each command its own file prefix.
-/// Default receipts path for `watch` or a root `launch`: a fresh file in [`WATCH_RECEIPTS_DIR`],
+// WO-315: validate the ancestors of the shared root state directory before creating descendants.
+/// Default path for `watch`, root `launch`, or root `ssh`: a fresh file in [`WATCH_RECEIPTS_DIR`],
 /// which must be a root-owned directory writable by nobody else.
 fn default_state_receipts(prefix: &str) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
+    // WO-315: start from the fixed system state path on each platform.
     let dir = Path::new(WATCH_RECEIPTS_DIR);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir)
-        .with_context(|| format!("cannot create {}; nothing was run", dir.display()))?;
+    // WO-315: find the existing prefix without treating permission errors as missing directories.
+    let existing = dir
+        .ancestors()
+        .find(|ancestor| {
+            !matches!(ancestor.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .context("cannot locate an existing state receipts directory ancestor")?;
+    // WO-315: validate the existing prefix, including targets of any trusted links.
+    let mut checked = check_receipts_ancestors(existing, &mut 40, existing != dir)?;
+    for component in dir.strip_prefix(existing)?.components() {
+        checked.push(component);
+        // WO-315: check each new directory before creating anything beneath it.
+        match std::fs::DirBuilder::new().mode(0o755).create(&checked) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot create {}; nothing was run", checked.display())
+                });
+            }
+        }
+        check_watch_receipts_dir(&checked)?;
+    }
+    // WO-315: retain the existing rule that the final state directory cannot be a symlink.
     check_watch_receipts_dir(dir)?;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     // WO-325: retain watch's timestamp and PID naming and distinguish launch sessions.
-    Ok(dir.join(format!("{prefix}-{ms}-{}.jsonl", std::process::id())))
+    // WO-315: open the receipt using the validated directory chain.
+    Ok(checked.join(format!("{prefix}-{ms}-{}.jsonl", std::process::id())))
 }
 
 // WO-240@v1: run the tree under the record-only gate, then print the report.
@@ -6514,29 +6533,51 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
         assert!(h.is_inert(), "no flags set => fully inert, no key handoff");
     }
 
-    // WO-315: cover flag precedence, XDG state, and unset or empty XDG fallback.
+    // WO-315: cover explicit precedence and each per-user fallback without real uid or environment changes.
     #[test]
     fn ssh_dispatch_receipt_path_selection() {
-        // WO-315: use synthetic paths without mutating the test process environment.
+        // WO-315: explicit relative paths keep their original bytes at either uid.
         let explicit = Path::new("custom.jsonl");
         // WO-315: model an XDG override independent of the home directory.
         let xdg = Path::new("/xdg");
-        // WO-315: model the default state directory under the caller's home.
+        // WO-315: model the caller's user-owned home without accessing it.
         let home = Path::new("/home/operator");
+        for euid in [0, 1000] {
+            assert_eq!(
+                ssh_receipts_path(euid, Some(explicit), Some(xdg), Some(home)).unwrap(),
+                SshReceiptsPath::Explicit(explicit.to_path_buf())
+            );
+        }
         assert_eq!(
-            ssh_receipts_path(Some(explicit), Some(xdg), Some(home)).unwrap(),
-            explicit
-        );
-        assert_eq!(
-            ssh_receipts_path(None, Some(xdg), Some(home)).unwrap(),
-            xdg.join("bulwark/ssh-receipts.jsonl")
+            ssh_receipts_path(1000, None, Some(xdg), Some(home)).unwrap(),
+            SshReceiptsPath::UserDefault(xdg.join("bulwark/ssh-receipts.jsonl"))
         );
         for xdg in [None, Some(Path::new(""))] {
             assert_eq!(
-                ssh_receipts_path(None, xdg, Some(home)).unwrap(),
-                home.join(".local/state/bulwark/ssh-receipts.jsonl")
+                ssh_receipts_path(1000, None, xdg, Some(home)).unwrap(),
+                SshReceiptsPath::UserDefault(home.join(".local/state/bulwark/ssh-receipts.jsonl"))
+            );
+            for home in [None, Some(Path::new(""))] {
+                assert!(ssh_receipts_path(1000, None, xdg, home).is_err());
+            }
+        }
+    }
+
+    // WO-315: root ignores both a user-owned HOME and an explicitly set XDG_STATE_HOME.
+    #[test]
+    fn ssh_root_dispatch_receipt_path_selection() {
+        // WO-315: a preserved user HOME must never select the root receipt destination.
+        let home = Path::new("/home/operator");
+        for xdg in [None, Some(Path::new("/home/operator/state"))] {
+            assert_eq!(
+                ssh_receipts_path(0, None, xdg, Some(home)).unwrap(),
+                SshReceiptsPath::RootDefault
             );
         }
+        assert_eq!(
+            ssh_receipts_path(0, None, None, None).unwrap(),
+            SshReceiptsPath::RootDefault
+        );
     }
 
     // WO-29@v1: prove either key option activates dispatch-time handoff.

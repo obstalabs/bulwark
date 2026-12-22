@@ -126,8 +126,10 @@ Two properties make this safe:
 <!-- WO-315: document local dispatch receipt triggers, location, and scope. -->
 Either hivebus flag or an explicit `--worker-uid` on a consent run appends a
 `hivebus_dispatch` JSON line to the local `--receipts FILE` path. Without
-`--receipts`, Bulwark uses
-`${XDG_STATE_HOME:-$HOME/.local/state}/bulwark/ssh-receipts.jsonl` and creates the
+`--receipts`, a root dispatcher writes `ssh-<timestamp>-<pid>.jsonl` in the
+root-owned state directory `/var/lib/bulwark/watch` on Linux or
+`/private/var/lib/bulwark/watch` on macOS. Other users default to
+`${XDG_STATE_HOME:-$HOME/.local/state}/bulwark/ssh-receipts.jsonl`, creating the
 directory with mode `0700`. The line records the dispatch target, resolved
 worker UID and public-key fingerprints. It contains no seed material or remote
 file decisions. Invocations without any of those dispatch flags create no
