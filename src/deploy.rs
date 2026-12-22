@@ -21,6 +21,13 @@ pub const DIST_REPO: &str = "obstalabs/bulwark";
 /// Local override for the static Linux gate payload streamed to memfd or shm.
 pub const STREAMABLE_GATE_ENV: &str = "BULWARK_GATE_BINARY";
 
+// WO-311: test-only release-base override, compiled IN only under the
+// `fault-injection` feature (debug-only; a release build compile_error!s on
+// that feature), so a shipped binary can never be pointed at another
+// download source. The dist tests use it to fetch from a loopback server.
+#[cfg(feature = "fault-injection")]
+pub const DIST_URL_BASE_ENV: &str = "BULWARK_TEST_DIST_URL_BASE";
+
 const DEPLOY_DIR_PREFIX: &str = "bulwark-deploy";
 const REMOTE_TMP: &str = "/tmp";
 const REMOTE_SHM: &str = "/dev/shm";
@@ -177,7 +184,24 @@ pub fn dist_asset(version: &str, arch: &str) -> Result<String> {
 // WO-18@v1: select and deploy a compatible remote binary before execution.
 /// The full download URL for a dist release asset.
 pub fn dist_url(version: &str, asset: &str) -> String {
-    format!("https://github.com/{DIST_REPO}/releases/download/v{version}/{asset}")
+    format!("{}/v{version}/{asset}", dist_release_base())
+}
+
+// WO-311: resolve the release download base. The loopback override is compiled
+// IN only under the test-only `fault-injection` feature; a default or release
+// build always resolves to the published GitHub base and cannot be redirected
+// at another download source. The `.sha256` URL is derived from `dist_url`, so
+// it follows the same base.
+fn dist_release_base() -> String {
+    #[cfg(feature = "fault-injection")]
+    if let Some(base) = std::env::var_os(DIST_URL_BASE_ENV) {
+        let base = base.to_string_lossy();
+        let base = base.trim_end_matches('/');
+        if !base.is_empty() {
+            return base.to_string();
+        }
+    }
+    format!("https://github.com/{DIST_REPO}/releases/download")
 }
 
 /// Whether the LOCAL binary can be scp'd to the remote and run there: true only
@@ -762,6 +786,11 @@ pub fn resolve_remote_bulwark(
 mod tests {
     use super::*;
 
+    // WO-311: serialize the tests that read or mutate the process-wide
+    // release-base override so the override test cannot race the pinned-URL
+    // assertions under a fault-injection build.
+    static DIST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     // WO-86@v1: keep every delivery rung selectable by its CLI value.
     fn deploy_mode_parses_known_values() {
@@ -819,6 +848,9 @@ mod tests {
     #[test]
     // WO-18@v1: keep remote bootstrap downloads pinned to the matching release.
     fn dist_url_points_at_tagged_release() {
+        // WO-311: share the override lock so a concurrent override test cannot
+        // redirect this pinned-URL assertion.
+        let _guard = DIST_ENV_LOCK.lock().unwrap();
         let url = dist_url("0.5.0", "bulwark-0.5.0-x86_64-unknown-linux-musl.tar.gz");
         assert_eq!(
             url,
@@ -827,8 +859,44 @@ mod tests {
     }
 
     #[test]
+    // WO-311: a DEFAULT build must ignore the release-base override — the
+    // override code is compiled out, so a shipped binary can never be pointed
+    // at another download source even with the variable set.
+    #[cfg(not(feature = "fault-injection"))]
+    fn dist_url_ignores_override_in_default_build() {
+        std::env::set_var("BULWARK_TEST_DIST_URL_BASE", "http://127.0.0.1:9");
+        let url = dist_url("0.5.0", "asset.tar.gz");
+        std::env::remove_var("BULWARK_TEST_DIST_URL_BASE");
+        assert_eq!(
+            url,
+            "https://github.com/obstalabs/bulwark/releases/download/v0.5.0/asset.tar.gz"
+        );
+    }
+
+    #[test]
+    // WO-311: under the test-only feature, the override redirects BOTH the
+    // asset URL and the derived `.sha256` URL to the loopback release base.
+    #[cfg(feature = "fault-injection")]
+    fn dist_url_honors_override_under_test_feature() {
+        let _guard = DIST_ENV_LOCK.lock().unwrap();
+        std::env::set_var(DIST_URL_BASE_ENV, "http://127.0.0.1:9/");
+        let url = dist_url("0.5.0", "asset.tar.gz");
+        let script = dist_fetch_script("0.5.0", "x86_64", "abc123").unwrap();
+        std::env::remove_var(DIST_URL_BASE_ENV);
+        assert_eq!(url, "http://127.0.0.1:9/v0.5.0/asset.tar.gz");
+        assert!(script
+            .contains("http://127.0.0.1:9/v0.5.0/bulwark-0.5.0-x86_64-unknown-linux-musl.tar.gz"));
+        assert!(script.contains(
+            "http://127.0.0.1:9/v0.5.0/bulwark-0.5.0-x86_64-unknown-linux-musl.tar.gz.sha256"
+        ));
+    }
+
+    #[test]
     // WO-18@v1: verify remote bootstrap artifacts before exposing their path.
     fn dist_fetch_script_verifies_checksum_and_echoes_path() {
+        // WO-311: share the override lock so a concurrent override test cannot
+        // redirect this checksum-script assertion.
+        let _guard = DIST_ENV_LOCK.lock().unwrap();
         let s = dist_fetch_script("0.5.0", "x86_64", "abc123").unwrap();
         // Pulls both the tarball and its sha256, and verifies with sha256sum -c.
         assert!(s.contains("bulwark-0.5.0-x86_64-unknown-linux-musl.tar.gz"));

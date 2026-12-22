@@ -2,9 +2,19 @@
 //!
 //! These exercise `bulwark ssh` end-to-end on a single Linux host acting as both
 //! the local launcher and the remote gate (target `nullbot@localhost`). They
-//! need passwordless `ssh localhost`, passwordless `sudo` (fanotify), and outshell
-//! tools (mkfifo, curl for the dist path), so they are `#[ignore]` and run under
-//! the VM harness only.
+//! need passwordless `ssh localhost` and passwordless `sudo` (fanotify), so they
+//! are `#[ignore]` and run under the VM harness only
+//! (`scripts/run-root-suites.sh`).
+//!
+//! WO-311: the suites are self-contained —
+//!  - the gate runs the binary under test from a ROOT-OWNED, non-writable copy
+//!    the fixture installs (`--deploy never`, the production lane), never the
+//!    `--allow-user-writable-engine` waiver;
+//!  - the dist path fetches from a LOOPBACK release server started by the test
+//!    (the `fault-injection` release-URL seam), never from GitHub, and a
+//!    checksum mismatch must refuse;
+//!  - the cross-tool hivebus proof requires the pinned hivebus the setup step
+//!    installs; a missing hivebus fails loudly, never skips.
 //!
 //! What they witness:
 //!  - the LOCAL operator relay receives a prompt and answers it (the agent does
@@ -13,19 +23,25 @@
 //!  - auto-deploy resolves a remote binary (existing / dist), and a bad mode
 //!    fails cleanly.
 
+use std::collections::HashMap;
 use std::fs;
 // WO-225: stream stdout/stderr concurrently with timestamps so the SSH tests can
 // prove prompt-lane delivery before consent grants and allow-only-after-grant order.
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 // WO-225: stat the protected file for the dev+ino identity the gate's decision
 // lines record (nullbot@localhost shares this host, so local stat == remote inode).
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 // WO-225: pipe stdout/stderr directly to timestamp operator prompts and gate decisions.
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+// WO-311: shared root-suite fixtures (the production-lane engine install).
+#[allow(dead_code)]
+mod common;
 
 // WO-18@v1: drive the built binary that auto-deploy ships to the remote host.
 fn bin() -> PathBuf {
@@ -91,6 +107,138 @@ fn join_lines(lines: &[(Instant, String)]) -> String {
     out
 }
 
+// WO-311: the installed engine is a host-global resource and the never-deploy
+// test asserts its ABSENCE; serialize every test that installs it or asserts
+// absence so parallel test threads cannot race the install/remove window.
+static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+
+// WO-311: recover a poisoned lock instead of cascading one test's panic into
+// every later test's lock acquisition.
+fn engine_serial() -> std::sync::MutexGuard<'static, ()> {
+    ENGINE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// WO-311: a loopback HTTP release server owned by the test. Records every path
+// served so assertions can prove the dist fetch hit THIS server, not GitHub.
+struct FakeRelease {
+    port: u16,
+    served: Arc<Mutex<Vec<String>>>,
+}
+
+// WO-311: minimal HTTP/1.1 responder for `curl -fsSL`: one request per
+// connection, Content-Length framing, Connection: close. Unknown paths 404.
+fn fake_release_server(responses: HashMap<String, Vec<u8>>) -> FakeRelease {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback release server");
+    let port = listener.local_addr().expect("loopback addr").port();
+    let served = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&served);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            // Read the request head (GET has no body); cap it so a stray
+            // connection can never grow this buffer without bound.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while head.len() < 16384 {
+                match stream.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            log.lock().unwrap().push(path.clone());
+            let (status, body) = match responses.get(&path) {
+                Some(body) => ("200 OK", body.clone()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    FakeRelease { port, served }
+}
+
+// WO-311: build the fake release in the exact layout dist_fetch_script expects:
+// the tarball unpacks to <asset-minus-.tar.gz>/bulwark, and the sha256 file's
+// first field is the tarball's digest. The archived binary is the test-built
+// engine itself, so the fetched gate is the binary under test for this arch.
+fn fake_release_archive(dir: &Path) -> (String, Vec<u8>, Vec<u8>) {
+    let version = env!("CARGO_PKG_VERSION");
+    let uname = Command::new("uname").arg("-m").output().expect("uname -m");
+    let arch = String::from_utf8_lossy(&uname.stdout).trim().to_string();
+    let triple = match arch.as_str() {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        "aarch64" => "aarch64-unknown-linux-musl",
+        other => panic!("no release asset naming for arch {other}"),
+    };
+    let asset = format!("bulwark-{version}-{triple}.tar.gz");
+    let unpacked = asset.trim_end_matches(".tar.gz").to_string();
+    let staging = dir.join("release-staging");
+    fs::create_dir_all(staging.join(&unpacked)).unwrap();
+    fs::copy(bin(), staging.join(&unpacked).join("bulwark")).unwrap();
+    let tarball_path = dir.join(&asset);
+    let status = Command::new("tar")
+        .arg("czf")
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&staging)
+        .arg(&unpacked)
+        .status()
+        .expect("run tar");
+    assert!(status.success(), "fake release tarball creation failed");
+    let tarball = fs::read(&tarball_path).unwrap();
+    let sum = Command::new("sha256sum")
+        .arg(&tarball_path)
+        .output()
+        .expect("run sha256sum");
+    assert!(sum.status.success(), "sha256sum of the fake release failed");
+    let digest = String::from_utf8_lossy(&sum.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(digest.len(), 64, "sha256sum must produce a 64-hex digest");
+    let sha_body = format!("{digest}  {asset}\n").into_bytes();
+    (asset, tarball, sha_body)
+}
+
+// WO-311: a deterministically WRONG checksum (first hex digit flipped) so the
+// mismatch case proves the verification, not a download failure.
+fn flip_digest(sha_body: &[u8]) -> Vec<u8> {
+    let mut bad = sha_body.to_vec();
+    bad[0] = if bad[0] == b'0' { b'1' } else { b'0' };
+    bad
+}
+
+// WO-311: a refused dist fetch leaves its deploy dir on the remote (the gate
+// script that would clean it never ran); remove this version's deploy dirs.
+fn cleanup_remote_dist_dirs(version: &str) {
+    let _ = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", TARGET])
+        .arg(format!(
+            "sudo sh -c 'rm -rf /tmp/bulwark-deploy-{version}-*'"
+        ))
+        .status();
+}
+
 /// `--auto allow-session`: the remote read of a protected file is denied on first
 /// touch, the local relay auto-answers allow-session, and the second read passes
 /// from cache. No interactive tty needed.
@@ -98,6 +246,10 @@ fn join_lines(lines: &[(Instant, String)]) -> String {
 #[test]
 #[ignore = "needs ssh localhost + sudo; VM only"]
 fn auto_allow_session_lets_second_read_through() {
+    // WO-311: production lane — install the root-owned engine copy and hold the
+    // install lock for the whole dispatch.
+    let _serial = engine_serial();
+    let _engine = common::RootEngine::install();
     let dir = scratch("auto");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=wo18\n").unwrap();
@@ -123,9 +275,10 @@ fn auto_allow_session_lets_second_read_through() {
         .args([
             "ssh",
             TARGET,
-            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: run the binary under test from the fixture's root-owned
+            // install (production lane), not a user-writable scp copy.
             "--deploy",
-            "scp",
+            "never",
             "--auto",
             "allow-session",
             "--auto-worker-uid",
@@ -292,6 +445,9 @@ fn auto_allow_session_lets_second_read_through() {
 #[test]
 #[ignore = "needs ssh localhost + sudo; VM only"]
 fn interactive_operator_grants_locally() {
+    // WO-311: production lane — root-owned engine copy, no waiver.
+    let _serial = engine_serial();
+    let _engine = common::RootEngine::install();
     let dir = scratch("interactive");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=interactive\n").unwrap();
@@ -318,9 +474,10 @@ fn interactive_operator_grants_locally() {
         .args([
             "ssh",
             TARGET,
-            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: run the binary under test from the fixture's root-owned
+            // install (production lane), not a user-writable scp copy.
             "--deploy",
-            "scp",
+            "never",
             "--auto-worker-uid",
             "--protect",
         ])
@@ -541,34 +698,75 @@ fn interactive_operator_grants_locally() {
 }
 
 /// `--deploy dist`: fetch the matching release tarball, verify its sha256, and
-/// run it. Uses the real published v0.5.0 dist release for this host's arch.
+/// run it. WO-311: the release is a FAKE archive served by a loopback HTTP
+/// server this test starts (via the fault-injection release-URL seam) — never
+/// GitHub, so the test is deterministic from the version bump until the tag.
+/// A second dispatch serves a WRONG checksum and must refuse before any gate
+/// runs.
 // WO-18@v1: auto-deploy fetches a checksum-verified release when the remote has no gate.
 #[test]
-#[ignore = "needs ssh localhost + sudo + network; VM only"]
+#[ignore = "needs ssh localhost + sudo; VM only"]
+// WO-311: the feature gate below is intentionally a compile-time constant asserted
+// at runtime, so an ignored run without the seam fails loudly instead of fetching
+// from GitHub (and the default build still compiles).
+#[allow(clippy::assertions_on_constants)]
 fn deploy_dist_fetches_and_runs() {
+    // WO-311: the release-URL seam exists only in fault-injection builds. Fail
+    // loudly BEFORE any dispatch rather than silently fetching from GitHub.
+    assert!(
+        cfg!(feature = "fault-injection"),
+        "deploy_dist_fetches_and_runs requires --features fault-injection \
+         (the loopback release-URL seam); run scripts/run-root-suites.sh"
+    );
     let dir = scratch("dist");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=dist\n").unwrap();
     let inner = format!("cat {s} 2>&1 || true", s = secret.display());
 
-    let out = Command::new(bin())
-        .args([
-            "ssh",
-            TARGET,
-            "--deploy",
-            "dist",
-            "--auto",
-            "deny",
-            "--auto-worker-uid",
-            "--protect",
-        ])
-        .arg(&secret)
-        // WO-149@v1: forward this test's own integrity state to the remote run.
-        .arg("--state")
-        .arg(dir.join("state.toml"))
-        .args(["--", "bash", "-c", &inner])
-        .output()
-        .expect("spawn bulwark ssh");
+    let version = env!("CARGO_PKG_VERSION");
+    let (asset, tarball, sha_body) = fake_release_archive(&dir);
+    let asset_path = format!("/v{version}/{asset}");
+    let sha_path = format!("{asset_path}.sha256");
+
+    // WO-311: one dispatch against a given loopback release server.
+    let dispatch = |server: &FakeRelease, state_dir: &Path| -> std::process::Output {
+        Command::new(bin())
+            .args([
+                "ssh",
+                TARGET,
+                "--deploy",
+                "dist",
+                "--auto",
+                "deny",
+                "--auto-worker-uid",
+                // WO-311: the dist rung lands the engine at a user-writable
+                // path BY CONSTRUCTION (docs/remote.md documents it as a waived
+                // dev lane); this test's subject is the fetch + checksum, so it
+                // exercises that lane. The consent/worker/hivebus tests run the
+                // production lane instead.
+                "--allow-user-writable-engine",
+                "--protect",
+            ])
+            .arg(&secret)
+            // WO-149@v1: forward this test's own integrity state to the remote run.
+            .arg("--state")
+            .arg(state_dir.join("state.toml"))
+            .args(["--", "bash", "-c", &inner])
+            // WO-311: point the dist fetch at the loopback release server.
+            .env(
+                "BULWARK_TEST_DIST_URL_BASE",
+                format!("http://127.0.0.1:{}", server.port),
+            )
+            .output()
+            .expect("spawn bulwark ssh")
+    };
+
+    // Happy path: the correct checksum is served, verified, and the gate runs.
+    let server = fake_release_server(HashMap::from([
+        (asset_path.clone(), tarball.clone()),
+        (sha_path.clone(), sha_body.clone()),
+    ]));
+    let out = dispatch(&server, &dir);
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -593,6 +791,53 @@ fn deploy_dist_fetches_and_runs() {
         combined.contains("[bulwark] deny ") || combined.contains("Operation not permitted"),
         "the fetched gate must enforce the protect (deny line); got:\n{combined}"
     );
+    // WO-311: prove the fetch came from the loopback server, never GitHub.
+    {
+        let served = server.served.lock().unwrap();
+        assert!(
+            served.iter().any(|p| p == &asset_path),
+            "the tarball must be fetched from the loopback release server; served: {served:?}"
+        );
+        assert!(
+            served.iter().any(|p| p == &sha_path),
+            "the checksum must be fetched from the loopback release server; served: {served:?}"
+        );
+    }
+
+    // Mismatch path: a wrong checksum must refuse the deploy before any gate run.
+    let bad_server = fake_release_server(HashMap::from([
+        (asset_path.clone(), tarball),
+        (sha_path.clone(), flip_digest(&sha_body)),
+    ]));
+    let bad_dir = scratch("dist-bad");
+    let out = dispatch(&bad_server, &bad_dir);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a checksum mismatch must refuse the dist deploy; got:\n{combined}"
+    );
+    assert!(
+        combined.contains("dist-fetch") && combined.contains("checksum or download"),
+        "the refusal must name the dist-fetch checksum failure; got:\n{combined}"
+    );
+    assert!(
+        !combined.contains("[bulwark] deny "),
+        "no gate may run after a checksum mismatch; got:\n{combined}"
+    );
+    // WO-311: both files were downloaded, so the refusal is the CHECKSUM, not a
+    // missing artifact.
+    {
+        let served = bad_server.served.lock().unwrap();
+        assert!(
+            served.iter().any(|p| p == &asset_path) && served.iter().any(|p| p == &sha_path),
+            "the mismatch case must download both artifacts before refusing; served: {served:?}"
+        );
+    }
+    cleanup_remote_dist_dirs(version);
 }
 
 /// WO-29: `--hivebus-worker-seed-generate` places a fresh worker seed on the
@@ -607,6 +852,9 @@ fn deploy_dist_fetches_and_runs() {
 #[test]
 #[ignore = "needs ssh localhost + sudo; VM only"]
 fn hivebus_seed_placed_0600_and_fingerprint_printed() {
+    // WO-311: production lane — root-owned engine copy, no waiver.
+    let _serial = engine_serial();
+    let _engine = common::RootEngine::install();
     // One dispatch with a slow agent; returns (launcher_output, remote_dir_listing,
     // seed_mode, seed_owner, seed_bytes_len) captured while the agent sleeps.
     let dispatch = |tag: &str| -> (String, String, String, String, usize) {
@@ -618,10 +866,11 @@ fn hivebus_seed_placed_0600_and_fingerprint_printed() {
             .args([
                 "ssh",
                 TARGET,
-                // WO-153@v1: stream the binary under test; an installed remote
-                // copy would test stale code and conflicts with the never-deploy test.
+                // WO-311: run the binary under test from the fixture's
+                // root-owned install (production lane); a fresh copy per test,
+                // never a stale installed release.
                 "--deploy",
-                "scp",
+                "never",
                 "--auto",
                 "deny",
                 "--auto-worker-uid",
@@ -740,6 +989,20 @@ fn hivebus_seed_placed_0600_and_fingerprint_printed() {
     );
 }
 
+// WO-311: scripts/run-root-suites.sh installs the PINNED hivebus into a script-owned
+// root-only directory and exports its absolute path in BULWARK_TEST_HIVEBUS, so the
+// proof never depends on (or modifies) the host's own hivebus. Unset (a manual run),
+// it falls back to the hivebus on the remote PATH.
+fn hivebus_under_test() -> String {
+    let bin = std::env::var("BULWARK_TEST_HIVEBUS").unwrap_or_else(|_| "hivebus".to_string());
+    // The value is interpolated into a remote shell command inside single quotes.
+    assert!(
+        !bin.is_empty() && bin.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)),
+        "BULWARK_TEST_HIVEBUS must be a plain path (no spaces or shell metacharacters); got {bin:?}"
+    );
+    bin
+}
+
 /// WO-46: the load-bearing CROSS-TOOL guard. WO-29's unit test pins bulwark's OWN
 /// derivation against a known key; this proves the seam against the REAL hivebus
 /// binary — that hivebus accepts a bulwark-placed seed AND derives the identical
@@ -748,13 +1011,16 @@ fn hivebus_seed_placed_0600_and_fingerprint_printed() {
 /// field; this test fails instead. (Manual proof recorded in bulwark/WO-29 notes,
 /// 2026-06-15; this is the automated regression guard.)
 ///
-/// PREREQ: a `hivebus` binary on the remote PATH (built for the remote's arch and
-/// installed, e.g. /usr/local/bin/hivebus). The test skips with a clear message if
-/// hivebus is absent, so it never silently passes on a host that cannot prove the
-/// loop.
+/// PREREQ: the PINNED hivebus installed on the remote by the setup step in
+/// scripts/run-root-suites.sh (version + checksum pinned in that script).
+/// WO-311: a missing hivebus is a broken runner setup and FAILS this test — the
+/// cross-tool proof never silently skips.
 #[test]
-#[ignore = "needs ssh localhost + sudo + a hivebus binary on the remote; VM only"]
+#[ignore = "needs ssh localhost + sudo + the pinned hivebus on the remote; VM only"]
 fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
+    // WO-311: production lane — root-owned engine copy, no waiver.
+    let _serial = engine_serial();
+    let _engine = common::RootEngine::install();
     let probe = |cmd: &str| -> String {
         let o = Command::new("ssh")
             .args(["-o", "BatchMode=yes", TARGET])
@@ -764,12 +1030,14 @@ fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
 
-    // Skip (not fail) when the cross-tool prerequisite is missing: this test can
-    // only PROVE the loop where hivebus exists; absence is "not exercised here".
-    if probe("command -v hivebus >/dev/null 2>&1 && echo yes").is_empty() {
-        eprintln!("(skip) no hivebus on {TARGET}; cross-tool loop not exercised here");
-        return;
-    }
+    // WO-311: the setup step installs the pinned hivebus and exports its path;
+    // absence here means the runner is broken. Fail loudly — never skip the proof.
+    let hivebus = hivebus_under_test();
+    assert!(
+        !probe(&format!("command -v {hivebus} >/dev/null 2>&1 && echo yes")).is_empty(),
+        "hivebus ({hivebus}) must be installed on {TARGET} by scripts/run-root-suites.sh \
+         (pinned version + checksum); a missing hivebus fails the setup, it never skips"
+    );
 
     // WO-153@v1: protect a real scratch file; current releases refuse a protect
     // path that does not exist.
@@ -781,10 +1049,10 @@ fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
         .args([
             "ssh",
             TARGET,
-            // WO-153@v1: stream the binary under test; an installed remote
-            // copy would test stale code and conflicts with the never-deploy test.
+            // WO-311: run the binary under test from the fixture's root-owned
+            // install (production lane), not a user-writable scp copy.
             "--deploy",
-            "scp",
+            "never",
             "--auto",
             "deny",
             "--auto-worker-uid",
@@ -809,13 +1077,13 @@ fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
     // same way hivebus's answerKeyFingerprint does: sha256-hex of the raw 32-byte
     // ed25519 public key. The whole pipeline runs remotely as root via one sudo sh
     // so the seed never crosses the wire or lands in argv.
-    let hivebus_fp = probe(
+    let hivebus_fp = probe(&format!(
         "sudo sh -c '\
          f=$(ls -t /tmp/bulwark-remote-*/hivebus/worker.seed 2>/dev/null | head -1); \
          [ -n \"$f\" ] || exit 0; \
-         pub=$(hivebus answer --signing-key \"$(cat \"$f\")\" --print-public-key 2>/dev/null | tail -1); \
-         printf %s \"$pub\" | base64 -d | sha256sum | cut -d\" \" -f1'",
-    );
+         pub=$({hivebus} answer --signing-key \"$(cat \"$f\")\" --print-public-key 2>/dev/null | tail -1); \
+         printf %s \"$pub\" | base64 -d | sha256sum | cut -d\" \" -f1'"
+    ));
 
     let out = child.wait_with_output().expect("wait");
     let launcher = format!(
@@ -856,6 +1124,9 @@ fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
 #[test]
 #[ignore = "needs ssh localhost; VM only"]
 fn deploy_never_without_binary_errors_clearly() {
+    // WO-311: hold the install lock so no sibling test's engine install can
+    // satisfy the "no bulwark on PATH" precondition while this test runs.
+    let _serial = engine_serial();
     // Point PATH at an empty dir on the remote so `command -v bulwark` fails.
     // We simulate "absent" by asking for a binary name that cannot exist via a
     // wrapper: run bulwark ssh against a target whose PATH has no bulwark.
@@ -906,6 +1177,9 @@ fn deploy_never_without_binary_errors_clearly() {
 #[test]
 #[ignore = "needs ssh localhost + sudo; VM only"]
 fn auto_worker_uid_runs_as_anonymous_uid_no_orphan() {
+    // WO-311: production lane — root-owned engine copy, no waiver.
+    let _serial = engine_serial();
+    let _engine = common::RootEngine::install();
     let dir = scratch("autoworker");
     let secret = dir.join("secret.env");
     fs::write(&secret, "x\n").unwrap();
@@ -915,9 +1189,10 @@ fn auto_worker_uid_runs_as_anonymous_uid_no_orphan() {
         .args([
             "ssh",
             TARGET,
-            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: run the binary under test from the fixture's root-owned
+            // install (production lane), not a user-writable scp copy.
             "--deploy",
-            "scp",
+            "never",
             "--auto",
             "deny",
             "--auto-worker-uid",

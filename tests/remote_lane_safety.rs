@@ -4,7 +4,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+// WO-311: MetadataExt reads uid/mode for the root-owned ancestor-chain check.
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -12,6 +13,67 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+// WO-311: resolve a non-root worker uid for the root proofs without assuming
+// `sudo -E` or SUDO_USER: prefer SUDO_UID (set under plain sudo), and as real
+// root (no SUDO_UID) fall back to a fixed non-root uid. Works in both contexts.
+fn fixture_worker_uid() -> u32 {
+    let sudo_uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    match sudo_uid {
+        Some(uid) if uid != 0 => uid,
+        // WO-311: real-root fallback — the conventional unprivileged `nobody` uid.
+        _ => 65534,
+    }
+}
+
+// WO-311: the ownership guard walks EVERY ancestor of the running engine
+// (first_user_writable_component in src/main.rs), so even a root-owned copy
+// under /var/tmp (mode 1777) is refused. Production-lane fixture roots live
+// under a base whose whole ancestor chain is root-owned and not
+// group/other-writable.
+const ROOT_FIXTURE_BASE: &str = "/var/lib/bulwark-test";
+
+// WO-311: create a unique fixture directory under the root-owned base, mode
+// 0755 regardless of umask, and verify the ancestor chain here so a broken
+// host fails loudly at setup instead of as a gate refusal mid-test. The base
+// is shared by concurrent fixtures and persists (root-owned 0755); each
+// unique directory is removed by its fixture's Drop on every exit path,
+// including unwinding from a failed assertion.
+fn root_fixture_dir(tag: &str) -> PathBuf {
+    assert_eq!(
+        unsafe { libc::geteuid() },
+        0,
+        "root-owned fixture dirs require root (plain sudo or a root login)"
+    );
+    let base = Path::new(ROOT_FIXTURE_BASE);
+    fs::create_dir_all(base).expect("create the root-owned fixture base");
+    std::os::unix::fs::chown(base, Some(0), Some(0)).expect("chown fixture base root:root");
+    fs::set_permissions(base, fs::Permissions::from_mode(0o755)).expect("chmod fixture base 0755");
+    for ancestor in [ROOT_FIXTURE_BASE, "/var/lib", "/var", "/"] {
+        let meta = fs::metadata(ancestor).unwrap_or_else(|e| panic!("stat {ancestor}: {e}"));
+        assert_eq!(
+            meta.uid(),
+            0,
+            "{ancestor} must be root-owned for a production-lane engine"
+        );
+        assert_eq!(
+            meta.mode() & 0o022,
+            0,
+            "{ancestor} must not be group/other-writable for a production-lane engine"
+        );
+    }
+    let dir = base.join(format!(
+        "{tag}-{}-{}",
+        std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).expect("create fixture dir under the root-owned base");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+        .expect("set fixture dir permissions");
+    dir
+}
 
 const STARTUP_BOUND: Duration = Duration::from_secs(15);
 const OUTSIDE_OPEN_BOUND: Duration = Duration::from_secs(2);
@@ -36,27 +98,37 @@ struct RemoteLaneFixture {
 
 // WO-181@v1: build executable transport fixtures around the real bulwark binary.
 impl RemoteLaneFixture {
+    // WO-311: production lane — the engine is a root-owned, non-writable copy,
+    // so the gate passes the ownership guard without the waiver.
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    // WO-311: the fail-closed proof needs an engine a non-root uid owns, so the
+    // root-launch ownership guard refuses it (the test's subject IS the refusal).
+    fn new_user_writable_engine() -> Self {
+        Self::build(true)
+    }
+
+    fn build(user_writable_engine: bool) -> Self {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
-            "run this root proof with sudo"
+            "run this root proof as root (plain sudo or a root login)"
         );
-        let worker_uid = std::env::var("SUDO_UID")
-            .expect("SUDO_UID must name the non-root worker for this root proof")
-            .parse::<u32>()
-            .expect("SUDO_UID must be numeric");
+        let worker_uid = fixture_worker_uid();
         assert_ne!(worker_uid, 0, "the worker must be non-root");
 
-        let root = PathBuf::from(format!(
-            "/var/tmp/bulwark-wo181-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).expect("create fixture root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
-            .expect("set fixture root permissions");
+        // WO-311: the engine copy below must pass the ownership guard's ancestor
+        // walk, so the fixture root lives under the root-owned base — never
+        // /var/tmp (mode 1777), which the guard refuses for any root launch.
+        let root = root_fixture_dir("bulwark-wo181");
         fs::create_dir(root.join("bin")).expect("create fixture bin");
+        // WO-311: the engine copy lives under bin/; make bin/ root-owned and not
+        // group/other-writable regardless of umask so the ownership guard's
+        // ancestor walk is deterministic.
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755))
+            .expect("set fixture bin permissions");
         fs::create_dir(root.join("home")).expect("create fixture home");
         fs::create_dir(root.join("evidence")).expect("create evidence directory");
         fs::set_permissions(root.join("evidence"), fs::Permissions::from_mode(0o700))
@@ -76,11 +148,17 @@ impl RemoteLaneFixture {
 
         fs::write(root.join("protected"), b"protected\n").expect("write protected fixture");
         fs::write(root.join("unrelated"), b"outside\n").expect("write unrelated fixture");
-        std::os::unix::fs::symlink(
-            env!("CARGO_BIN_EXE_bulwark"),
-            root.join("bin").join("bulwark"),
-        )
-        .expect("link bulwark under fixture PATH");
+        // WO-311: copy the engine (not a symlink to the user-writable test
+        // binary) so its ownership is controlled by the fixture. A root-owned
+        // copy passes the ownership guard; a worker-owned copy triggers the
+        // refusal the fail-closed proof asserts.
+        let engine = root.join("bin").join("bulwark");
+        fs::copy(env!("CARGO_BIN_EXE_bulwark"), &engine).expect("copy engine under fixture PATH");
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755))
+            .expect("make fixture engine executable");
+        let engine_owner = if user_writable_engine { worker_uid } else { 0 };
+        std::os::unix::fs::chown(&engine, Some(engine_owner), Some(engine_owner))
+            .expect("set fixture engine owner");
 
         let fixture = Self { root, worker_uid };
         fixture.script(
@@ -350,7 +428,9 @@ fn pipe_capacity(path: &Path) -> usize {
 #[ignore = "requires root and Linux fanotify"]
 fn stopped_prompt_reader_never_blocks_remote_decisions() {
     let fixture = RemoteLaneFixture::new();
-    let mut cli = fixture.spawn(true);
+    // WO-311: the fixture engine is root-owned, so the gate passes the ownership
+    // guard without the waiver.
+    let mut cli = fixture.spawn(false);
 
     wait_for_file(&fixture.root.join("lanes"), STARTUP_BOUND, "lane creation");
     wait_for_file(
@@ -438,7 +518,9 @@ fn stopped_prompt_reader_never_blocks_remote_decisions() {
 #[test]
 #[ignore = "requires Linux + root for fanotify"]
 fn remote_gate_without_waiver_refuses_fail_closed() {
-    let fixture = RemoteLaneFixture::new();
+    // WO-311: a worker-owned engine copy so the root-launch ownership guard
+    // refuses it — this test's subject IS the no-waiver refusal.
+    let fixture = RemoteLaneFixture::new_user_writable_engine();
     let mut cli = fixture.spawn(false);
 
     // The gate refuses before opening the prompt FIFO, so it exits non-zero and
@@ -480,23 +562,23 @@ impl GateLaneFixture {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
-            "run this root proof with sudo"
+            "run this root proof as root (plain sudo or a root login)"
         );
-        let worker_uid = std::env::var("SUDO_UID")
-            .expect("SUDO_UID must name the non-root worker for this root proof")
-            .parse::<u32>()
-            .expect("SUDO_UID must be numeric");
+        let worker_uid = fixture_worker_uid();
         assert_ne!(worker_uid, 0, "the worker must be non-root");
 
-        let root = PathBuf::from(format!(
-            "/var/tmp/bulwark-wo182-gate-{}-{}",
-            std::process::id(),
-            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).expect("create gate fixture root");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
-            .expect("set gate fixture permissions");
+        // WO-311: the root-owned engine copy must pass the ownership guard's
+        // ancestor walk — /var/tmp (mode 1777) is refused for any root launch.
+        let root = root_fixture_dir("bulwark-wo182-gate");
         fs::write(root.join("protected"), b"protected\n").expect("write protected fixture");
+        // WO-311: a root-owned, non-writable engine copy so the gate passes the
+        // ownership guard without the waiver (production lane).
+        let engine = root.join("bulwark-engine");
+        fs::copy(env!("CARGO_BIN_EXE_bulwark"), &engine).expect("copy gate fixture engine");
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755))
+            .expect("make gate fixture engine executable");
+        std::os::unix::fs::chown(&engine, Some(0), Some(0))
+            .expect("chown gate fixture engine root");
         Self { root, worker_uid }
     }
 
@@ -566,10 +648,11 @@ impl GateLaneFixture {
         let stderr_path = case.join("stderr");
         let stdout = File::create(&stdout_path).expect("create gate stdout capture");
         let stderr = File::create(&stderr_path).expect("create gate stderr capture");
-        let child = Command::new(env!("CARGO_BIN_EXE_bulwark"))
+        // WO-311: run the root-owned engine copy (production lane); the gate
+        // passes the ownership guard without the waiver.
+        let child = Command::new(self.root.join("bulwark-engine"))
             .args([
                 "run",
-                "--allow-user-writable-engine",
                 "--consent",
                 "remote",
                 "--host-label",
@@ -689,12 +772,9 @@ impl MissingLaneFixture {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
-            "run this root proof with sudo"
+            "run this root proof as root (plain sudo or a root login)"
         );
-        let worker_uid = std::env::var("SUDO_UID")
-            .expect("SUDO_UID must name the non-root worker for this root proof")
-            .parse::<u32>()
-            .expect("SUDO_UID must be numeric");
+        let worker_uid = fixture_worker_uid();
         assert_ne!(worker_uid, 0, "the worker must be non-root");
 
         let root = PathBuf::from(format!(

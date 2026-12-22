@@ -14,6 +14,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+// WO-311: shared root-suite fixtures (the production-lane engine install).
+#[allow(dead_code)]
+mod common;
+
 // WO-25@v1: prove the remote Landlock floor rejects reads outside explicit grants.
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bulwark"))
@@ -40,6 +44,10 @@ const TARGET: &str = "nullbot@localhost";
 #[test]
 #[ignore = "needs ssh localhost + sudo + Landlock (5.13+); VM only"]
 fn ssh_hardened_allows_grant_denies_outside() {
+    // WO-311: production lane — run the binary under test from the fixture's
+    // root-owned install, not a user-writable scp copy that the root-launch
+    // ownership guard would refuse.
+    let _engine = common::RootEngine::install();
     let dir = scratch("hardened");
     let allowed = dir.join("allowed");
     fs::create_dir_all(&allowed).unwrap();
@@ -54,9 +62,10 @@ fn ssh_hardened_allows_grant_denies_outside() {
         needle.display()
     );
 
-    // WO-153@v1: stream the binary under test, not an installed remote copy.
+    // WO-311: run the binary under test from the fixture's root-owned install
+    // (production lane), not an installed remote copy of a stale release.
     let out = Command::new(bin())
-        .args(["ssh", TARGET, "--deploy", "scp", "--hardened", "--allow"])
+        .args(["ssh", TARGET, "--deploy", "never", "--hardened", "--allow"])
         .arg(&grant)
         // WO-149@v1: forward this test's own integrity state to the remote run.
         .arg("--state")
