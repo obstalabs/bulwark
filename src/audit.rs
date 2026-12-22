@@ -11,6 +11,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+// WO-316: read recorded labels through the shared parser.
+use crate::receipt::RecordedSource;
+
 // WO-5@v1: make policy matching and decision audit output deterministic.
 /// Minimal flat view of one receipt line. We extract only the fields we render,
 /// using the same hand-rolled approach as the writer (no serde_json dep).
@@ -18,7 +21,8 @@ struct Row {
     ts_ms: u128,
     pid: i64,
     decision: String,
-    source: String,
+    // WO-316: recorded labels enter through one parse function.
+    source: RecordedSource,
     path: String,
     ancestry: String,
     // WO-240@v1: shadow-mode flag; absent on every non-watch receipt.
@@ -99,7 +103,8 @@ fn parse_row(line: &str) -> Option<Row> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(-1),
         decision: text("decision")?,
-        source: text("source").unwrap_or_default(),
+        // WO-316: an unknown label is kept as recorded; a missing one reads as "".
+        source: RecordedSource::parse(text("source").unwrap_or_default()),
         path: text("path").unwrap_or_else(|| "?".to_string()),
         ancestry: text("ancestry").unwrap_or_default(),
         // WO-240@v1: only the literal `true` written by the gate sets the flag.
@@ -385,7 +390,7 @@ pub fn render(path: &Path, json: bool) -> Result<(usize, usize, usize)> {
                     r.ts_ms,
                     r.pid,
                     json_escape(&r.decision),
-                    json_escape(&r.source),
+                    json_escape(r.source.as_str()),
                     json_escape(&r.path),
                     json_escape(&r.ancestry),
                 )
@@ -403,7 +408,13 @@ pub fn render(path: &Path, json: bool) -> Result<(usize, usize, usize)> {
         for r in &rows {
             println!(
                 "{:<14}  {:<7}  {:<8}  {:<9}  {:<24}  {}",
-                r.ts_ms, r.pid, r.decision, r.source, r.path, r.ancestry
+                r.ts_ms,
+                r.pid,
+                r.decision,
+                // WO-316: print the label exactly as recorded.
+                r.source.as_str(),
+                r.path,
+                r.ancestry
             );
         }
         println!("\n{allow} allow, {deny} deny, {skipped} unparsed");
@@ -434,6 +445,24 @@ fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // WO-316: a label Rust does not know must reach the reader exactly as recorded.
+    #[test]
+    fn recorded_source_labels_are_never_dropped() {
+        for label in [
+            "",
+            "static",
+            "edge-error",
+            "watch",
+            "integrity",
+            "added-by-swift",
+        ] {
+            let line = format!(r#"{{"decision":"deny","source":"{label}"}}"#);
+            assert_eq!(parse_row(&line).unwrap().source.as_str(), label);
+        }
+        let unlabelled = parse_row(r#"{"decision":"deny"}"#).unwrap();
+        assert_eq!(unlabelled.source.as_str(), "");
+    }
 
     // WO-5@v1: make policy matching and decision audit output deterministic.
     #[test]

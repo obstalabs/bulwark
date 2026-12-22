@@ -186,7 +186,8 @@ fn rust_supervisor_reports_abnormal_edge_exit_after_child_exit() {
     for needle in [
         "ES edge exited abnormally",
         "ES edge exited while child was running",
-        r#"source: "integrity""#,
+        // WO-316: the source is a declared variant; its JSON value is pinned in receipt.rs.
+        "source: ReceiptSource::Integrity",
     ] {
         assert!(source.contains(needle), "gate_macos.rs missing {needle}");
     }

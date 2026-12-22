@@ -29,7 +29,8 @@ use crate::consent::{ConsentRequest, Source, Verdict};
 use crate::proctree;
 use crate::protect::{InodeKey, ProtectedSet};
 // WO-314: carry path and ancestry fidelity into permission receipts.
-use crate::receipt::{Decision, LogSink, Receipt, ReceiptLog, ReceiptMarkers};
+// WO-316: every receipt names a declared source.
+use crate::receipt::{Decision, LogSink, Receipt, ReceiptLog, ReceiptMarkers, ReceiptSource};
 
 const ANCESTRY_MAX_DEPTH: usize = 16;
 
@@ -788,9 +789,13 @@ fn respond(
 }
 
 // WO-314: preserve the original intent in receipts for undelivered responses.
-fn response_failure_reason(verdict: &str, source: &str) -> String {
+// WO-316: take the closed source type and keep the existing reason text.
+fn response_failure_reason(verdict: &str, source: ReceiptSource) -> String {
     // WO-314: plain unprotected opens have no policy source label.
-    let source = if source.is_empty() { "none" } else { source };
+    let source = match source {
+        ReceiptSource::Unprotected => "none",
+        source => source.as_str(),
+    };
     format!("intended {verdict} ({source}); fanotify response failed; gate teardown")
 }
 
@@ -822,7 +827,8 @@ fn respond_and_record(
             log.record_open(
                 &Receipt {
                     decision: Decision::Unanswered,
-                    source: "response-fail",
+                    // WO-316: name the declared source.
+                    source: ReceiptSource::ResponseFail,
                     reason: &reason,
                     ..receipt
                 },
@@ -940,6 +946,7 @@ fn answer_deferred(
         }
     }
     // WO-314: attribute an undelivered verdict to response failure and retain the consent source in its reason.
+    // WO-316: carry the consent source as a declared receipt source.
     let original_source = source_str(source);
     // WO-314: allocate the diagnostic only when both writes were rejected.
     let failure_reason;
@@ -947,7 +954,8 @@ fn answer_deferred(
     let (reason, source) = match actual {
         None => {
             failure_reason = response_failure_reason(verdict.as_str(), original_source);
-            (failure_reason.as_str(), "response-fail")
+            // WO-316: name the declared source.
+            (failure_reason.as_str(), ReceiptSource::ResponseFail)
         }
         Some(actual) if actual != requested => (
             "fanotify allow response failed; denied on retry",
@@ -1305,7 +1313,8 @@ fn drain_and_deny(fan: &FanFd, buf: &mut [u8], log: &mut ReceiptLog) -> Result<u
                         path: &path,
                         ancestry: &proctree::render(&chain),
                         reason: "denied on supervisor shutdown",
-                        source: "shutdown",
+                        // WO-316: name the declared source.
+                        source: ReceiptSource::Shutdown,
                         would_deny: false, // WO-240@v1: only watch receipts carry the flag.
                     };
                     // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1487,7 +1496,8 @@ fn decide(
                 path: "?",
                 ancestry: &ancestry,
                 reason: "watch: cannot stat event fd (inode unknown); run would deny",
-                source: "watch",
+                // WO-316: name the declared source.
+                source: ReceiptSource::Watch,
                 would_deny: true,
             };
             // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1515,7 +1525,8 @@ fn decide(
                 path: "?",
                 ancestry: &ancestry,
                 reason: "in-tree open denied: cannot stat event fd (inode unknown)",
-                source: "fstat-fail",
+                // WO-316: name the declared source.
+                source: ReceiptSource::FstatFail,
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
             };
             // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1568,7 +1579,8 @@ fn decide(
                 } else {
                     "not in allowlist (default deny)"
                 },
-                source: "allowlist",
+                // WO-316: name the declared source.
+                source: ReceiptSource::Allowlist,
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
             };
             // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1593,7 +1605,8 @@ fn decide(
                 } else {
                     "watch: not protected"
                 },
-                source: "watch",
+                // WO-316: name the declared source.
+                source: ReceiptSource::Watch,
                 would_deny,
             };
             // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1640,7 +1653,8 @@ fn decide_denylist(
             ancestry,
             // WO-188@v1: name a response fallback rather than claiming a policy denial.
             reason: "not protected",
-            source: "",
+            // WO-316: name the declared source.
+            source: ReceiptSource::Unprotected,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         };
         // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1664,7 +1678,8 @@ fn decide_denylist(
             path,
             ancestry,
             reason: "denied on supervisor teardown",
-            source: "shutdown",
+            // WO-316: name the declared source.
+            source: ReceiptSource::Shutdown,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         };
         // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1718,7 +1733,8 @@ fn decide_denylist(
                     path,
                     ancestry,
                     reason,
-                    source: Source::Static.as_str(),
+                    // WO-316: name the declared source.
+                    source: ReceiptSource::Static,
                     would_deny: false, // WO-240@v1: only watch receipts carry the flag.
                 };
                 // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1738,7 +1754,8 @@ fn decide_denylist(
                 path,
                 ancestry,
                 reason: "consent worker unavailable",
-                source: Source::Static.as_str(),
+                // WO-316: name the declared source.
+                source: ReceiptSource::Static,
                 would_deny: false, // WO-240@v1: only watch receipts carry the flag.
             };
             // WO-314: finalize the receipt only after the kernel response attempt.
@@ -1760,8 +1777,9 @@ fn verdict_reason(v: Verdict) -> &'static str {
 }
 
 // WO-8@v1: keep consent decisions off the supervised process's channel.
-fn source_str(s: Source) -> &'static str {
-    s.as_str()
+// WO-316: return the declared receipt source instead of a free string.
+fn source_str(s: Source) -> ReceiptSource {
+    s.receipt_source()
 }
 
 // ---- child process management ----------------------------------------------

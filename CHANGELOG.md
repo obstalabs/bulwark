@@ -16,6 +16,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Boundary statements corrected against the code: delegation, directory coverage per platform, how tree membership is decided, the fail-closed macOS exception, how `--hardened` relates to the gate, and which mode needs root.
 <!-- WO-308: record the corrected macOS consent text. -->
 - The docs now say macOS `--consent socket` asks at startup, once for each file and directory the protected paths resolve to, and never mid-run, instead of saying it is unavailable.
+- <!-- WO-316: record the timestamp failure format and source reference. --> Rust-written receipts, including dispatch and summary records, record a failed clock read as `ts_ms: null` with `clock_error: true`, and the receipt reference lists each platform’s source values.
+- <!-- WO-316: compare the documented macOS sources with the Swift gate. --> A test fails when a line that mentions a receipt source changes in the Swift gate, so the documented macOS sources are reviewed.
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
 - <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.
