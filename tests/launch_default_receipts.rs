@@ -6,7 +6,8 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::{chown, MetadataExt};
+// WO-325: set fixture modes independently of the runner's umask.
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -19,15 +20,21 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
     const WORKER_ID: u32 = 65534;
     // WO-325: keep the protected file, project directory, and integrity state on the test mount.
     let fixture = common::TestFs::new("wo325");
+    // WO-325: allow the dropped worker to traverse the test mount under umask 0077.
+    fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o755)).unwrap();
     // WO-325: the released default points into this deliberately user-owned directory.
     let project = fixture.path("project");
     fs::create_dir(&project).unwrap();
+    // WO-325: make the project traversable with an explicit fixture mode.
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o755)).unwrap();
     chown(&project, Some(WORKER_ID), Some(WORKER_ID)).unwrap();
     assert_eq!(fs::metadata(&project).unwrap().uid(), WORKER_ID);
 
     // WO-325: cause a known denied open so an empty receipt file cannot pass.
     let secret = project.join("secret.txt");
     fs::write(&secret, "wo325 protected fixture\n").unwrap();
+    // WO-325: let the worker reach the gate rather than fail ordinary file permissions.
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
     // WO-325: use an auditing profile whose command must observe the denial to exit successfully.
     let policy = project.join("Bulwark.toml");
     fs::write(
@@ -40,6 +47,8 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
         ),
     )
     .unwrap();
+    // WO-325: keep the policy readable by the root launcher under any fixture umask.
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o644)).unwrap();
 
     // WO-325: vary only --receipts, and let root drop the agent to the project owner.
     let launch = || {
@@ -74,6 +83,17 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
     );
     assert!(!project.join("explicit.jsonl").exists());
 
+    // WO-325: remember existing file names so cleanup cannot remove a preexisting receipt.
+    let state_dir = Path::new("/var/lib/bulwark/watch");
+    // WO-325: the first root launch may create the state directory itself.
+    let before = match fs::read_dir(state_dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {} before launch: {error}", state_dir.display()),
+    };
+
     // WO-325: omit --receipts to exercise the default; 0.12.0 fails here on the cwd.
     let output = launch().output().unwrap();
     // WO-325: locate the session file via the operator-visible startup line.
@@ -88,10 +108,13 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
     );
     // WO-325: verify the reported file lives under the expected protected state root.
     let parent = receipts.parent().unwrap();
-    assert_eq!(parent, Path::new("/var/lib/bulwark/watch"));
+    // WO-325: require the printed path to be in the directory that was snapshotted.
+    assert_eq!(parent, state_dir);
     // WO-325: check that the default has the launch-specific name rather than watch's prefix.
     let name = receipts.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("launch-") && name.ends_with(".jsonl"));
+    // WO-325: do not adopt or delete a receipt that existed before this launch.
+    assert!(!before.iter().any(|entry| entry == name), "{receipts:?}");
 
     // WO-325: verify the directory ownership and write bits required by the receipts guard.
     let directory = fs::symlink_metadata(parent).unwrap();
@@ -100,7 +123,6 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
     assert_eq!(directory.mode() & 0o022, 0);
     // WO-325: read the printed file and clean up this run's receipt without touching shared state.
     let body = fs::read_to_string(receipts).unwrap();
-    fs::remove_file(receipts).unwrap();
     assert!(
         body.lines()
             .any(|line| line.contains(r#""decision":"deny""#)
@@ -108,4 +130,6 @@ fn audited_launch_writes_receipts_outside_the_user_owned_project() {
         "missing deny receipt for {}: {body}",
         secret.display()
     );
+    // WO-325: remove only the new receipt containing this fixture's denied open.
+    fs::remove_file(receipts).unwrap();
 }

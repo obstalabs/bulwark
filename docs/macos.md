@@ -213,6 +213,8 @@ only proves it when `es_new_client` starts.
 ## Static deny-list run
 
 Receipts need a root-owned directory.
+<!-- WO-325: document the trusted default for audited root launches. -->
+When run as root with `audit = true` and no `--receipts`, `bulwark launch` writes to `/private/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl`.
 
 ```sh
 sudo install -d -m 0755 /private/var/bulwark/receipts

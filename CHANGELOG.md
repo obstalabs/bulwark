@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - <!-- WO-315: keep privileged SSH receipts in trusted engine state. --> Root `bulwark ssh` dispatches default to the engine state directory, so a preserved user home or XDG state directory no longer blocks dispatch.
-- <!-- WO-325: record the default receipts path for audited root launches. --> On Linux, `bulwark launch` as root with `audit = true` and no `--receipts` writes a per-run file at `/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl` and prints the path at startup.
+- <!-- WO-325: record the default receipts path for audited root launches. --> With `audit = true` and no `--receipts`, root `bulwark launch` writes `launch-<timestamp-ms>-<pid>.jsonl` under `/var/lib/bulwark/watch` on Linux and `/private/var/lib/bulwark/watch` on macOS, and prints the path at startup.
 - <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
