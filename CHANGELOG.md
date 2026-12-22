@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
 - <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.

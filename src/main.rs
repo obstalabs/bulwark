@@ -602,10 +602,11 @@ enum Cmd {
         // --deploy never, so the default stays refuse.
         // WO-272@v1: the remote invocation omits --receipts.
         // WO-272: describe where users see the waiver warning.
+        // WO-315: local dispatch receipts are independent of the engine waiver.
         /// Allow the REMOTE engine to run from a user-writable path. When the
         /// waiver is used, the engine warns once on stderr, which SSH relays.
-        /// `bulwark ssh` writes no receipts. Development lanes only. A production
-        /// remote installs with `sudo bulwark install-root`.
+        /// Development lanes only. A production remote installs with
+        /// `sudo bulwark install-root`.
         #[arg(long = "allow-user-writable-engine")]
         allow_user_writable_engine: bool,
 
@@ -630,6 +631,13 @@ enum Cmd {
         /// fingerprint locally so you can pin it before first contact.
         #[arg(long = "hivebus-worker-seed-generate", conflicts_with = "hardened")]
         hivebus_worker_seed_generate: bool,
+
+        // WO-315: choose a local sink for the dispatch record.
+        /// Append a local dispatch receipt when either hivebus flag or
+        /// --worker-uid is set for a consent run. Defaults to
+        /// ${XDG_STATE_HOME:-$HOME/.local/state}/bulwark/ssh-receipts.jsonl.
+        #[arg(long = "receipts", value_name = "FILE")]
+        receipts: Option<PathBuf>,
 
         // WO-49: worker privilege drop.
         // WO-115: consent needs a uid that cannot open the lanes.
@@ -1028,6 +1036,8 @@ fn main() -> Result<()> {
             allow_user_writable_engine,
             hivebus_architect_pub,
             hivebus_worker_seed_generate,
+            // WO-315: capture the dispatcher's local receipts option.
+            receipts,
             worker_uid,
             auto_worker_uid,
             state,
@@ -1048,6 +1058,8 @@ fn main() -> Result<()> {
                 auto: auto.as_deref(),
                 deploy_mode: mode,
                 hivebus,
+                // WO-315: keep the local path with the dispatcher.
+                receipts: receipts.as_deref(),
                 worker_uid,
                 auto_worker_uid,
                 allow_user_writable_engine,
@@ -2241,6 +2253,8 @@ struct SshArgs<'a> {
     auto: Option<&'a str>,
     deploy_mode: deploy::DeployMode,
     hivebus: HivebusDispatch<'a>,
+    // WO-315: carry the local dispatch receipt destination.
+    receipts: Option<&'a Path>,
     worker_uid: Option<u32>,
     auto_worker_uid: bool,
     // WO-258@v1: waiver for the REMOTE engine (development deploy lanes only).
@@ -2501,6 +2515,88 @@ fn wait_remote_gate_and_controls(
     }
 }
 
+// WO-315: resolve the local destination without touching the filesystem.
+fn ssh_receipts_path(
+    explicit: Option<&Path>,
+    xdg_state_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    // WO-315: treat an empty XDG_STATE_HOME like an unset variable.
+    let state = match xdg_state_home.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) => path.to_path_buf(),
+        None => home
+            .filter(|path| !path.as_os_str().is_empty())
+            .context("set XDG_STATE_HOME, HOME, or --receipts for SSH dispatch receipts")?
+            .join(".local/state"),
+    };
+    Ok(state.join("bulwark/ssh-receipts.jsonl"))
+}
+
+// WO-315: prepare the default directory and apply existing privileged receipt checks.
+fn prepare_ssh_receipts(explicit: Option<&Path>) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // WO-315: only the default path may create parent directories.
+    let path = ssh_receipts_path(
+        explicit,
+        std::env::var_os("XDG_STATE_HOME").as_deref().map(Path::new),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+    )?;
+    // WO-315: keep the same effective-uid boundary as local run receipts.
+    let privileged = unsafe { libc::geteuid() } == 0;
+    if explicit.is_none() {
+        // WO-315: the default always includes a bulwark directory.
+        let dir = path.parent().expect("default SSH receipts have a parent");
+        if privileged {
+            // WO-315: validate the existing prefix before creating any directories as root.
+            let absolute = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(dir)
+            };
+            // WO-315: find the nearest existing parent of the private state directory.
+            let existing = absolute
+                .ancestors()
+                .find(|ancestor| {
+                    !matches!(ancestor.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .context("cannot locate an existing SSH receipts directory ancestor")?;
+            // WO-315: work from the validated prefix when creating missing descendants.
+            let mut checked = check_receipts_ancestors(existing, &mut 40, existing != absolute)?;
+            for component in absolute.strip_prefix(existing)?.components() {
+                checked.push(component);
+                // WO-315: check each new entry before descending through a sticky parent.
+                let created = std::fs::DirBuilder::new().mode(0o700).create(&checked);
+                match created {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("cannot create SSH receipts directory {}", checked.display())
+                        })
+                    }
+                }
+                check_receipts_dir(&checked, &checked.symlink_metadata()?, false)?;
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| {
+                    format!("cannot create SSH receipts directory {}", dir.display())
+                })?;
+        }
+    }
+    if privileged {
+        return check_run_receipts_path(&path);
+    }
+    Ok(path)
+}
+
 // WO-9@v1: coordinate the remote gate and its prompt and verdict lanes.
 fn cmd_ssh(args: SshArgs) -> Result<i32> {
     use std::io::{BufRead, BufReader, Write};
@@ -2514,6 +2610,8 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         auto,
         deploy_mode,
         hivebus,
+        // WO-315: consume the local path only for a requested dispatch receipt.
+        receipts,
         worker_uid,
         auto_worker_uid,
         allow_user_writable_engine,
@@ -2550,6 +2648,9 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         anyhow::bail!("--protect is required (or use --hardened with --allow)");
     }
 
+    // WO-315: an automatically resolved uid alone does not request a file receipt.
+    let record_dispatch = !hivebus.is_inert() || worker_uid.is_some();
+
     // A unique run dir on the remote host holds the two lane FIFOs. The name
     // carries an UNGUESSABLE random token (not just the local pid): the dir lives
     // in world-writable /tmp on the remote, so a predictable name would let a
@@ -2570,6 +2671,12 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         auto_worker_uid,
         run_id,
     )?);
+    // WO-315: check the local receipt sink before staging anything on the remote host.
+    let receipt_path = record_dispatch
+        .then(|| prepare_ssh_receipts(receipts))
+        .transpose()?;
+    // WO-315: retain the human dispatch message even without a file destination.
+    let mut receipts = ReceiptLog::new(receipt_path.as_deref())?;
     let run_token = rand_token();
     let deploy_id = format!("{run_id}-{run_token}");
     // Resolve delivery before choosing the lane base; streamed
@@ -2636,7 +2743,6 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
                 eprintln!("[bulwark] hivebus architect key relayed, fingerprint: {fp}");
             }
         }
-        let mut receipts = ReceiptLog::new(None)?;
         receipts.record_dispatch(&receipt::DispatchReceipt {
             target,
             worker_pub_fingerprint: placed.and_then(|p| p.worker_fingerprint.as_deref()),
@@ -2644,6 +2750,8 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
             worker_uid,
         });
     }
+    // WO-315: drain the local dispatch record before launching the remote gate.
+    drop(receipts);
 
     // The remote orchestration script is now JUST the gate: create the FIFOs,
     // run the gate (it appends prompts to the prompt lane and reads verdicts
@@ -6351,6 +6459,31 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
     fn hivebus_dispatch_default_is_inert() {
         let h = HivebusDispatch::default();
         assert!(h.is_inert(), "no flags set => fully inert, no key handoff");
+    }
+
+    // WO-315: cover flag precedence, XDG state, and unset or empty XDG fallback.
+    #[test]
+    fn ssh_dispatch_receipt_path_selection() {
+        // WO-315: use synthetic paths without mutating the test process environment.
+        let explicit = Path::new("custom.jsonl");
+        // WO-315: model an XDG override independent of the home directory.
+        let xdg = Path::new("/xdg");
+        // WO-315: model the default state directory under the caller's home.
+        let home = Path::new("/home/operator");
+        assert_eq!(
+            ssh_receipts_path(Some(explicit), Some(xdg), Some(home)).unwrap(),
+            explicit
+        );
+        assert_eq!(
+            ssh_receipts_path(None, Some(xdg), Some(home)).unwrap(),
+            xdg.join("bulwark/ssh-receipts.jsonl")
+        );
+        for xdg in [None, Some(Path::new(""))] {
+            assert_eq!(
+                ssh_receipts_path(None, xdg, Some(home)).unwrap(),
+                home.join(".local/state/bulwark/ssh-receipts.jsonl")
+            );
+        }
     }
 
     // WO-29@v1: prove either key option activates dispatch-time handoff.

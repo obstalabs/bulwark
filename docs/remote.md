@@ -123,9 +123,15 @@ Two properties make this safe:
   not an operator secret withheld from the agent — so root-owned `0600` is key
   hygiene (keep other remote users out), not secret isolation.
 
-Receipts record the dispatch by **fingerprint only** — seed bytes never reach a
-receipt. With neither flag set, `bulwark ssh` behaves exactly as before: no key
-handoff, byte-identical remote script.
+<!-- WO-315: document local dispatch receipt triggers, location, and scope. -->
+Either hivebus flag or an explicit `--worker-uid` on a consent run appends a
+`hivebus_dispatch` JSON line to the local `--receipts FILE` path. Without
+`--receipts`, Bulwark uses
+`${XDG_STATE_HOME:-$HOME/.local/state}/bulwark/ssh-receipts.jsonl` and creates the
+directory with mode `0700`. The line records the dispatch target, resolved
+worker UID and public-key fingerprints. It contains no seed material or remote
+file decisions. Invocations without any of those dispatch flags create no
+dispatch receipt file.
 
 > The owner is the gate uid — root by default, or the `--worker-uid` account when
 > the worker is dropped (below): the seed is `chown`ed to it so the unprivileged
@@ -181,11 +187,12 @@ bulwark ssh user@prod-host --auto-worker-uid \
   --protect /etc -- claude
 ```
 
+<!-- WO-315: auto-worker selection alone does not activate local receipt logging. -->
 The agent runs as an **anonymous** uid — bulwark scans for a free number (checked
 with `getent`) and `setuid`s to it. **No account is created**, so there is nothing
 to tear down and nothing to orphan: when the dispatch exits, the uid is simply
-unused again. The chosen uid is recorded in the dispatch receipt (the auditable
-trace). It gives the same protection as `--worker-uid` (the kill check is numeric —
+unused again. When a hivebus flag is enabled, the dispatch receipt includes the
+chosen uid. It gives the same protection as `--worker-uid` (the kill check is numeric —
 a non-root agent cannot signal the root gate whether or not the uid has a name).
 
 - The dropped agent gets `HOME`/`USER`/`LOGNAME` in its environment, so tools that
@@ -250,9 +257,10 @@ which is user-writable until you install it.
 
 <!-- WO-272@v1: the SSH invocation omits `--receipts`. -->
 <!-- WO-272: tell development-lane users where the waiver warning appears. -->
+<!-- WO-315: keep the waiver description independent of local receipt logging. -->
 Root must not execute a user-writable engine, so those development lanes run only
 with `--allow-user-writable-engine`. The engine warns once on stderr when the
-waiver is used, and SSH relays the warning. `bulwark ssh` writes no receipts.
+waiver is used, and SSH relays the warning.
 The production lane is `sudo bulwark install-root` on the remote host followed by
 `--deploy never`: the installed engine is root-owned and needs no waiver.
 
