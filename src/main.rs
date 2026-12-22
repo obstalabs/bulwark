@@ -560,6 +560,9 @@ enum Cmd {
     /// refuses to launch unless the agent runs under `--auto-worker-uid` or a
     /// `--worker-uid` other than root and the SSH login user, so it cannot
     /// answer its own prompts.
+    // WO-317: tell operators where the remote consent engine persists decisions.
+    /// Consent runs write decision receipts on the remote host at
+    /// /var/lib/bulwark/ssh/<run_id>.jsonl.
     Ssh {
         /// Remote target, `user@host`.
         target: String,
@@ -605,7 +608,7 @@ enum Cmd {
         // dist, or an uninstalled binary under --deploy never) runs only with this;
         // production remotes run `sudo bulwark install-root` on the host and
         // --deploy never, so the default stays refuse.
-        // WO-272@v1: the remote invocation omits --receipts.
+        // WO-272@v1: SSH originally omitted --receipts. WO-317 adds the remote sink.
         // WO-272: describe where users see the waiver warning.
         // WO-315: local dispatch receipts are independent of the engine waiver.
         /// Allow the REMOTE engine to run from a user-writable path. When the
@@ -1816,6 +1819,57 @@ fn remote_state_arg(state: Option<&Path>) -> String {
     }
 }
 
+// WO-317: keep durable decision evidence outside the SSH run directory.
+const REMOTE_RECEIPTS_DIR: &str = "/var/lib/bulwark/ssh";
+
+// WO-317: accept only the fixed-width lowercase hex token used by the client.
+fn validate_remote_run_id(run_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        run_id.len() == 32
+            && run_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid SSH receipt run ID: expected 32 lowercase hexadecimal digits"
+    );
+    Ok(())
+}
+
+// WO-317: bind the validated run identifier to its remote evidence path.
+fn remote_receipts_path(run_id: &str) -> Result<PathBuf> {
+    validate_remote_run_id(run_id)?;
+    Ok(Path::new(REMOTE_RECEIPTS_DIR).join(format!("{run_id}.jsonl")))
+}
+
+// WO-317: the client reports where the record is; it never reads it back or claims it is complete.
+struct RemoteReceiptsNotice<'a> {
+    // WO-317: print the same durable location at the beginning and end.
+    path: &'a Path,
+    // WO-317: stays false on every error return, so those exits carry the warning too.
+    ended_normally: bool,
+}
+
+// WO-317: report the location after every return from a started session.
+impl Drop for RemoteReceiptsNotice<'_> {
+    // WO-317: an engine that was cut off cannot report its own loss, so the client says it may have.
+    fn drop(&mut self) {
+        use std::io::Write;
+
+        // WO-317: a hung-up terminal must not turn the exit notice into a panic.
+        let mut stderr = std::io::stderr();
+        let path = self.path.display();
+        let _ = writeln!(stderr, "[bulwark] remote receipts (exit): {path}");
+        if !self.ended_normally {
+            let _ = writeln!(stderr, "[bulwark] remote record may be incomplete: {path}");
+        }
+    }
+}
+
+// WO-317: ssh reports a lost link as 255 and a remote shell reports a signal as 128 plus its number.
+fn remote_ended_normally(exit_code: Option<i32>, stop_signal: i32) -> bool {
+    stop_signal == 0 && matches!(exit_code, Some(0..=128))
+}
+
+// WO-317: pass the remote evidence location to the consent engine.
 #[allow(clippy::too_many_arguments)]
 fn build_gate_script(
     remote_dir: &str,
@@ -1831,7 +1885,13 @@ fn build_gate_script(
     agent: &str,
     // WO-258@v1: opt-in waiver for a remote dev-lane engine at a user-writable path.
     allow_user_writable_engine: bool,
+    // WO-317: optional for existing script fixtures that exercise only the lanes.
+    receipts: Option<&Path>,
 ) -> String {
+    // WO-317: quote the persistent remote path as a single engine argument.
+    let receipts = receipts
+        .map(|path| format!("--receipts {} ", shell_quote(&path.to_string_lossy())))
+        .unwrap_or_default();
     // WO-49: emit `--worker-uid <uid> ` on the remote sudo line when requested.
     // Empty otherwise, so the script is byte-identical to the pre-WO-49 form when
     // no worker uid is set (the inert regression test depends on this).
@@ -1859,6 +1919,16 @@ fn build_gate_script(
             )
         }
         None => String::new(),
+    };
+    // WO-317: forward the debug-only writer fault through sudo for localhost tests.
+    #[cfg(feature = "fault-injection")]
+    let env_prefix = if !receipts.is_empty()
+        && !env_prefix.is_empty()
+        && std::env::var_os("BULWARK_TEST_LOG_WRITER_BLOCK").is_some()
+    {
+        format!("{env_prefix}BULWARK_TEST_LOG_WRITER_BLOCK=1 ")
+    } else {
+        env_prefix
     };
     let remote_invocation = invocation_with_worker_env(remote_invocation, &env_prefix);
     let state = remote_state_arg(state);
@@ -1905,7 +1975,7 @@ trap cleanup EXIT INT TERM HUP
 mkfifo -m 600 {pl} {vl}
 {deploy}{invoke} run --consent remote --host-label {hl} \
   --prompt-out {pl} --verdict-in {vl} \
-  {state}{worker}{protect}{waiver} -- {agent}
+  {state}{worker}{receipts}{protect}{waiver} -- {agent}
 "#,
         dir = remote_dir,
         pl = prompt_lane,
@@ -2674,7 +2744,20 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         .transpose()?;
     // WO-315: retain the human dispatch message even without a file destination.
     let mut receipts = ReceiptLog::new(receipt_path.as_deref())?;
-    let run_token = rand_token();
+    // WO-317: use one random token for the remote run directory and its receipt file.
+    let run_token = {
+        // WO-317: require a fresh 128-bit token before provisioning a remote run.
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|error| anyhow::anyhow!("cannot generate SSH receipt run ID: {error}"))?;
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    // WO-317: reject a malformed token before building either path.
+    let remote_receipts = remote_receipts_path(&run_token)?;
+    // WO-317: retain the local PID on the transient directory while reusing the receipt token.
     let deploy_id = format!("{run_id}-{run_token}");
     // Resolve delivery before choosing the lane base; streamed
     // modes keep runtime control files in /dev/shm so /tmp can be absent.
@@ -2768,7 +2851,20 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         worker_uid,
         &agent,
         allow_user_writable_engine,
+        // WO-317: send the remote file path independently of the local dispatch sink.
+        Some(&remote_receipts),
     );
+
+    // WO-317: print the remote evidence location before starting the gate.
+    eprintln!(
+        "[bulwark] remote receipts (start): {}",
+        remote_receipts.display()
+    );
+    // WO-317: report the path after the supervised session finishes.
+    let mut receipts_notice = RemoteReceiptsNotice {
+        path: &remote_receipts,
+        ended_normally: false,
+    };
 
     eprintln!("[bulwark] ssh {target}: enforcement on the REMOTE kernel; consent routed locally");
 
@@ -2913,6 +3009,9 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         Some(status) => {
             // WO-209: reap the SSH sessions even when the operator is blocked on stdin.
             stop_remote_gate_and_controls(&mut gate, &mut prompt_reader, &mut verdict_writer);
+            // WO-317: a terminal interrupt can end ssh before the wait loop sees the stop.
+            receipts_notice.ended_normally =
+                remote_ended_normally(status.code(), SSH_STOP_SIGNAL.load(Ordering::SeqCst));
             Ok(status.code().unwrap_or(1))
         }
     }
@@ -4211,6 +4310,43 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
         .resolve(refuse_root_from_user_writable_path)?;
     receipt::set_engine_unverified(waived);
 
+    // WO-317: classify the resolved directory before choosing exclusive creation or append.
+    let ssh_receipts = args
+        .receipts
+        .is_some_and(|path| receipt_in_reserved_dir(path, Path::new(REMOTE_RECEIPTS_DIR)));
+    if ssh_receipts {
+        // WO-317: validate and prepare the sink before opening either consent lane.
+        let path = args.receipts.expect("SSH receipts path present");
+        (|| {
+            // WO-317: reserve this directory for privileged SSH consent-run files.
+            anyhow::ensure!(
+                may_write_ssh_receipts(
+                    matches!(args.consent, ConsentMode::Remote),
+                    args.deny_all,
+                    args.watch,
+                    args.hardened,
+                    unsafe { libc::geteuid() },
+                ),
+                "SSH receipts require a privileged remote consent run"
+            );
+            // WO-317: verify the exact filename shape before creating any directory.
+            let run_id = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .context("expected an SSH receipt filename ending in .jsonl")?;
+            validate_remote_run_id(run_id)?;
+            prepare_default_receipts_dir(Path::new(REMOTE_RECEIPTS_DIR))?;
+            receipt::set_ssh_receipt_identity(run_id)
+        })()
+        .with_context(|| {
+            format!(
+                "cannot prepare SSH receipts {}; nothing was run",
+                path.display()
+            )
+        })?;
+    }
+
     // WO-268@v1: a directory writer can replace the name of an open receipts file.
     // WO-268: check the file sink before run or launch can start a worker.
     let checked_receipts = if !args.watch && unsafe { libc::geteuid() } == 0 {
@@ -4525,7 +4661,8 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
         let desc = reason.describe();
         eprintln!("[bulwark] INTEGRITY TAINTED: {desc} — protected reads require fresh consent; clear with `bulwark reset`");
         // One audit receipt for the taint, so the decision is on the record.
-        let mut log = ReceiptLog::new(args.receipts)?;
+        // WO-317: keep the human integrity line outside the per-open SSH file.
+        let mut log = ReceiptLog::new(if ssh_receipts { None } else { args.receipts })?;
         log.record(&Receipt {
             pid: std::process::id() as i32,
             dev: 0,
@@ -4629,6 +4766,8 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
     if let Err(e) = store.mark_clean_shutdown() {
         eprintln!("[bulwark] warn: could not record clean shutdown: {e}");
     }
+    // WO-317: the gate has dropped its log, so this states what an SSH run failed to persist.
+    receipt::report_ssh_record_loss();
     code
 }
 
@@ -4719,6 +4858,61 @@ fn check_run_receipts_path(path: &Path) -> Result<PathBuf> {
     })
 }
 
+// WO-317: an allow-list run also accepts --consent remote, so deny_all must be refused by name.
+fn may_write_ssh_receipts(
+    consent_remote: bool,
+    deny_all: bool,
+    watch: bool,
+    hardened: bool,
+    euid: u32,
+) -> bool {
+    consent_remote && !deny_all && !watch && !hardened && euid == 0
+}
+
+// WO-317: classify aliases by their resolved parent, including the first run before mkdir.
+fn receipt_in_reserved_dir(path: &Path, reserved: &Path) -> bool {
+    // WO-317: resolve every existing component before appending a missing directory suffix.
+    fn resolve_dir(dir: &Path) -> Option<PathBuf> {
+        // WO-317: include the current directory for relative receipt arguments.
+        let absolute = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(dir)
+        };
+        // WO-317: find a prefix the filesystem can resolve without creating directories.
+        for prefix in absolute.ancestors() {
+            match prefix.canonicalize() {
+                Ok(mut resolved) => {
+                    // WO-317: do not turn a traversal through a nonexistent directory into a valid path.
+                    let suffix = absolute.strip_prefix(prefix).ok()?;
+                    if suffix
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    {
+                        resolved.push(suffix);
+                        return Some(resolved);
+                    }
+                    return None;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    path.parent()
+        .and_then(|parent| {
+            resolve_dir(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+        })
+        .zip(resolve_dir(reserved))
+        .is_some_and(|(parent, reserved)| parent == reserved || same_file(&parent, &reserved))
+}
+
 // WO-268@v1: trusted system links such as macOS /var still need their targets checked.
 // WO-268: walk from the root so a writable component cannot hide behind a link or `..`.
 fn check_receipts_ancestors(
@@ -4777,12 +4971,25 @@ fn check_receipts_ancestors(
 // WO-240@v1: the default receipts directory passes the same check as a supplied one.
 // WO-325: share directory creation and validation while giving each command its own file prefix.
 // WO-315: validate the ancestors of the shared root state directory before creating descendants.
+// WO-317: share the same checked directory provisioning with remote decision receipts.
 /// Default path for `watch`, root `launch`, or root `ssh`: a fresh file in [`WATCH_RECEIPTS_DIR`],
 /// which must be a root-owned directory writable by nobody else.
 fn default_state_receipts(prefix: &str) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+    // WO-317: keep the existing filename format on the shared checked directory.
     // WO-315: start from the fixed system state path on each platform.
-    let dir = Path::new(WATCH_RECEIPTS_DIR);
+    let checked = prepare_default_receipts_dir(Path::new(WATCH_RECEIPTS_DIR))?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // WO-325: retain watch's timestamp and PID naming and distinguish launch sessions.
+    // WO-315: open the receipt using the validated directory chain.
+    Ok(checked.join(format!("{prefix}-{ms}-{}.jsonl", std::process::id())))
+}
+
+// WO-317: provision watch, launch, dispatch and remote decision directories with the same checked walk.
+fn prepare_default_receipts_dir(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     // WO-315: find the existing prefix without treating permission errors as missing directories.
     let existing = dir
         .ancestors()
@@ -4808,13 +5015,8 @@ fn default_state_receipts(prefix: &str) -> Result<PathBuf> {
     }
     // WO-315: retain the existing rule that the final state directory cannot be a symlink.
     check_watch_receipts_dir(dir)?;
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    // WO-325: retain watch's timestamp and PID naming and distinguish launch sessions.
-    // WO-315: open the receipt using the validated directory chain.
-    Ok(checked.join(format!("{prefix}-{ms}-{}.jsonl", std::process::id())))
+    // WO-317: use the checked path so callers need not follow directory aliases again.
+    Ok(checked)
 }
 
 // WO-240@v1: run the tree under the record-only gate, then print the report.
@@ -6417,6 +6619,8 @@ mod tests {
             None,
             "'claude' '-p' 'fix it'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         let expected = "set -e\n\
 cleanup() {\n  \
@@ -6452,6 +6656,88 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
         );
     }
 
+    // WO-317: require the consent invocation to carry the persistent receipt path.
+    #[test]
+    fn gate_script_passes_remote_receipts_path() {
+        // WO-317: use a valid token to exercise the same path builder as the client.
+        let path = remote_receipts_path("0123456789abcdef0123456789abcdef").unwrap();
+        // WO-317: verify the path is an engine argument for a normal worker dispatch.
+        let script = build_gate_script(
+            "/tmp/bulwark-remote-test",
+            "/tmp/bulwark-remote-test/prompts",
+            "/tmp/bulwark-remote-test/verdicts",
+            "sudo -n /usr/local/bin/bulwark",
+            None,
+            None,
+            "nullbot@host",
+            "--protect '/etc/shadow'",
+            None,
+            Some(60000),
+            "'agent'",
+            false,
+            Some(&path),
+        );
+        assert!(script.contains(
+            "--receipts '/var/lib/bulwark/ssh/0123456789abcdef0123456789abcdef.jsonl' --protect"
+        ));
+        // WO-317: reject traversal, incorrect width, and characters outside the token alphabet.
+        for invalid in ["../etc/shadow", "00", "0123456789abcdef0123456789abcdeF"] {
+            assert!(remote_receipts_path(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    // WO-317: recognize equivalent path spellings and directory links before any append.
+    #[test]
+    fn reserved_receipts_directory_uses_filesystem_identity() {
+        // WO-317: exercise resolution without creating privileged system directories.
+        let scratch = test_scratch_dir("wo317-receipts-dir");
+        // WO-317: check the first-run path before the directory exists.
+        let reserved = scratch.join("ssh");
+        assert!(receipt_in_reserved_dir(
+            &reserved.join("run.jsonl"),
+            &reserved
+        ));
+        std::fs::create_dir(&reserved).unwrap();
+        std::os::unix::fs::symlink(&reserved, scratch.join("alias")).unwrap();
+        for spelling in ["ssh/./run.jsonl", "ssh/../ssh/run.jsonl", "alias/run.jsonl"] {
+            assert!(
+                receipt_in_reserved_dir(&scratch.join(spelling), &reserved),
+                "{spelling}"
+            );
+        }
+        assert!(!receipt_in_reserved_dir(
+            &scratch.join("run.jsonl"),
+            &reserved
+        ));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-317: only an ordinary exit status may leave out the incomplete-record warning.
+    #[test]
+    fn remote_end_is_normal_only_for_an_ordinary_exit() {
+        for code in [0, 1, 127, 128] {
+            assert!(remote_ended_normally(Some(code), 0), "{code}");
+        }
+        // WO-317: remote signal statuses and a lost link.
+        for code in [129, 137, 143, 255] {
+            assert!(!remote_ended_normally(Some(code), 0), "{code}");
+        }
+        // WO-317: local ssh killed by a signal, then an operator stop that raced a clean exit.
+        assert!(!remote_ended_normally(None, 0));
+        assert!(!remote_ended_normally(Some(0), libc::SIGINT));
+    }
+
+    // WO-317: each disqualifying run shape is refused on its own.
+    #[test]
+    fn only_a_privileged_remote_consent_run_may_write_ssh_receipts() {
+        assert!(may_write_ssh_receipts(true, false, false, false, 0));
+        assert!(!may_write_ssh_receipts(false, false, false, false, 0));
+        assert!(!may_write_ssh_receipts(true, true, false, false, 0));
+        assert!(!may_write_ssh_receipts(true, false, true, false, 0));
+        assert!(!may_write_ssh_receipts(true, false, false, true, 0));
+        assert!(!may_write_ssh_receipts(true, false, false, false, 1000));
+    }
+
     // WO-153@v1: the launch script must consume, not recreate, the run directory.
     #[test]
     fn gate_script_requires_exclusively_precreated_run_dir() {
@@ -6474,6 +6760,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             None,
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -6519,6 +6807,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             Some(1000),
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         let sequence = format!("{run_dir}\n{hivebus_dir}\n{script}");
 
@@ -6627,6 +6917,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             Some(1000),
             "'claude'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             with.contains("--worker-uid 1000 --protect '/etc/shadow'"),
@@ -6650,6 +6942,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             None,
             "'claude'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             !without.contains("--worker-uid"),
@@ -6683,6 +6977,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             Some(60000),
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             script.contains("--worker-uid 60000"),
@@ -6824,6 +7120,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             Some(60000),
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             consent.contains("--state '/tmp/isolated state.toml' --worker-uid 60000"),
@@ -6955,6 +7253,8 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             None,
             "'agent'",
             true,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert_eq!(
             consent.matches("--allow-user-writable-engine").count(),
@@ -7592,6 +7892,8 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             None,
             "'/bin/true'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         let cleanup_start = script.find("cleanup() {").expect("cleanup definition");
         let trap_line = "trap cleanup EXIT INT TERM HUP";
@@ -7682,6 +7984,8 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             Some(1000),
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             with.contains(&format!(
@@ -7702,6 +8006,8 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             None,
             "'agent'",
             false,
+            // WO-317: keep this fixture focused on the existing script behavior.
+            None,
         );
         assert!(
             !without.contains(VERDICT_KEEPALIVE_ENV),

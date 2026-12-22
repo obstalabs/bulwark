@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # WO-311: self-contained root-suite runner for the remote bulwark suites.
 #
-# Runs remote_deploy, remote_hardened and remote_lane_safety as root on a
+# WO-317: run remote_receipts alongside the deployment, hardened and lane suites.
+# Runs the localhost SSH suites as root on a
 # disposable test VM — nullbot (arm64) or bulwark-vm-amd64 (x86_64). It provisions
 # everything the suites need so they are deterministic and never reach GitHub:
 #   - passwordless `ssh <test-user>@localhost` for the root launcher,
@@ -243,18 +244,24 @@ fill HIVEBUS_SHA256_* in this script"
     log "hivebus $HIVEBUS_VERSION installed (checksum verified) at $HIVEBUS_BIN; the proof uses it"
 }
 
-# --- build + run the three remote suites (WO-311 criterion 5) ---------------
+# --- build + run the remote suites (WO-311 criterion 5) --------------------
 run_suites() {
     local logdir
     logdir="/var/tmp/bulwark-root-suites-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$logdir"
-    # fault-injection compiles in the dist test's loopback release-URL seam; it is
-    # debug-only and never enabled in a release build.
+    # WO-317: build the remote receipt writer stall probe alongside the dist seam.
+    # Fault injection is debug-only.
     cargo build --tests --features fault-injection
     local suite
-    for suite in remote_deploy remote_hardened remote_lane_safety; do
+    # WO-317: capture the receipt-to-observation proof in the VM log.
+    for suite in remote_deploy remote_hardened remote_lane_safety remote_receipts; do
         log "=== $suite ==="
-        cargo test --features fault-injection --test "$suite" -- --ignored --test-threads=1 2>&1 \
+        # WO-317: show the receipt suite's successful guest and receipt output.
+        local -a test_args=(--ignored --test-threads=1)
+        if [ "$suite" = remote_receipts ]; then
+            test_args+=(--show-output)
+        fi
+        cargo test --features fault-injection --test "$suite" -- "${test_args[@]}" 2>&1 \
             | tee "$logdir/$suite.log"
     done
     log "all remote suites passed; logs: $logdir"

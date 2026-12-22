@@ -27,6 +27,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The documented manual Linux install now works as printed: it names the directory the archive extracts into and verifies the checksum first. The containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
 
 ### Changed
+- <!-- WO-317: document bounded remote receipt delivery. --> `bulwark ssh` consent runs persist file-decision receipts with the remote nodename and run ID; the remote engine reports lost records as it exits, and the client says the record may be incomplete when the remote side did not end normally.
 <!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->
 - Remote-consent tests assert the first protected read was denied (non-zero exit, kernel denial text, and a `decision:deny` receipt for the protected inode stamped strictly earlier than the relay's `allow-session` grant) and that the cache-allow receipt is not earlier than that grant, so premature cache authorization or an allow-everything remote gate fails. The SSH deploy tests assert that the local operator received the prompt-lane consent prompt for the protected file on stderr before the grant, that pre-grant reads stay denied, and that the relayed allow decision and post-grant read occur only after the grant (the SSH path writes no receipts file).
 <!-- WO-314@v1: record the kernel-accepted response and the new receipt markers. -->

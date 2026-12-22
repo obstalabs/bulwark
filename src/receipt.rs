@@ -11,10 +11,12 @@ use std::ffi::CString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
-use std::path::Path;
+// WO-317: the exit notice keeps its own copy of the receipt path.
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, sync_channel, SyncSender};
-use std::sync::Arc;
+// WO-317: set remote receipt identity once, before the gate starts its writers.
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +102,52 @@ fn now_unix_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+// WO-317: attach remote identity to the file sink without changing gate events or stderr.
+struct SshReceiptIdentity {
+    // WO-317: record the remote kernel's nodename, independently of the SSH target alias.
+    host: String,
+    // WO-317: correlate each decision with the client-announced filename.
+    run_id: String,
+}
+
+// WO-317: the remote engine handles exactly one SSH run per process.
+static SSH_RECEIPT_IDENTITY: OnceLock<SshReceiptIdentity> = OnceLock::new();
+
+// WO-317: scope wire-format enrichment to the remote file writer.
+impl SshReceiptIdentity {
+    // WO-317: add identity to decision JSON while leaving the human formatter untouched.
+    fn attach(&self, line: &mut String) {
+        // WO-317: insert the fields before the existing object's closing brace.
+        line.pop();
+        line.push_str(&format!(
+            r#","host":"{}","run_id":"{}"}}"#,
+            json_escape(&self.host),
+            json_escape(&self.run_id)
+        ));
+    }
+}
+
+// WO-317: capture the remote host from uname before starting the supervised agent.
+pub fn set_ssh_receipt_identity(run_id: &str) -> Result<()> {
+    // WO-317: libc fills the nodename in the native utsname layout.
+    let mut uts = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    if unsafe { libc::uname(uts.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot read remote uname nodename");
+    }
+    // WO-317: uname returns a NUL-terminated nodename on success.
+    let uts = unsafe { uts.assume_init() };
+    // WO-317: preserve the node name as JSON text even on hosts with non-UTF-8 names.
+    let host = unsafe { std::ffi::CStr::from_ptr(uts.nodename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    SSH_RECEIPT_IDENTITY
+        .set(SshReceiptIdentity {
+            host,
+            run_id: run_id.to_owned(),
+        })
+        .map_err(|_| anyhow!("SSH receipt identity was already set"))
 }
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
@@ -207,6 +255,8 @@ struct SinkCounters {
     submitted: AtomicU64,
     written: AtomicU64,
     dropped: AtomicU64,
+    // WO-317: tells a closed file from one the drain bound abandoned or never summarised.
+    closed: AtomicBool,
 }
 
 /// WO-154@v1: a message to the receipts-file writer. `Line` is one
@@ -363,7 +413,8 @@ pub struct ReceiptLog {
 /// workspace from redirecting root's receipts create/append to an arbitrary
 /// directory via an intermediate symlink (WO-156).
 // WO-156@v2: pin every receipts-path component and refuse unsafe aliases.
-fn open_receipts_file(path: &Path) -> Result<std::fs::File> {
+// WO-317: require an unused filename for each SSH run.
+fn open_receipts_file(path: &Path, exclusive: bool) -> Result<std::fs::File> {
     // A relative path is walked from the process's REAL cwd, opened once as a
     // directory fd (".", O_DIRECTORY|O_CLOEXEC) so the walk is pinned to the cwd
     // inode — never a path string built from current_dir(). A rename of a cwd
@@ -420,6 +471,21 @@ fn open_receipts_file(path: &Path) -> Result<std::fs::File> {
             // ownership checks. A hardlinked file (nlink != 1) or one owned by a
             // different uid skips O_NOFOLLOW and would let a planted file in a
             // writable dir be appended under its OWNER's identity — refuse both.
+            // WO-317: prevent any append caller from reaching the reserved directory through an alias.
+            if !exclusive && is_ssh_receipts_dir(dirfd) {
+                unsafe { libc::close(dirfd) };
+                return Err(anyhow!(
+                    "reserved SSH receipts directory: {}",
+                    path.display()
+                ));
+            }
+            // WO-317: refuse an existing SSH receipt instead of mixing two runs.
+            let create = if exclusive {
+                libc::O_CREAT | libc::O_EXCL
+            } else {
+                libc::O_CREAT
+            };
+            // WO-317: use the checked openat walk for the exclusive SSH create.
             let fd = unsafe {
                 libc::openat(
                     dirfd,
@@ -427,7 +493,7 @@ fn open_receipts_file(path: &Path) -> Result<std::fs::File> {
                     libc::O_WRONLY
                         | libc::O_NOFOLLOW
                         | libc::O_NONBLOCK
-                        | libc::O_CREAT
+                        | create
                         | libc::O_APPEND
                         | libc::O_CLOEXEC,
                     0o600,
@@ -545,6 +611,27 @@ fn system_symlink_ok_stat(dirfd: libc::c_int, lst: &libc::stat) -> Result<bool> 
     Ok(link_root && dir_root && dir_not_writable)
 }
 
+// WO-317: enforce the reserved-directory rule against the pinned parent, including bind aliases.
+fn is_ssh_receipts_dir(dirfd: libc::c_int) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // WO-317: the reserved directory may not exist on machines that have never run SSH consent.
+    let Ok(reserved) = std::fs::metadata(crate::REMOTE_RECEIPTS_DIR) else {
+        return false;
+    };
+    // WO-317: compare the directory that openat will actually use.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(dirfd, stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // WO-317: fstat initialized the native device and inode fields.
+    let stat = unsafe { stat.assume_init() };
+    // WO-317: device and inode types vary across the supported Unix targets.
+    #[allow(clippy::unnecessary_cast)]
+    let matches = stat.st_dev as u64 == reserved.dev() && stat.st_ino as u64 == reserved.ino();
+    matches
+}
+
 // WO-154@v1: construct and expose bounded off-loop receipt writers.
 // WO-155@v1: own bounded writer shutdown and final accounting.
 // WO-156@v2: open the receipts file through pinned directory descriptors.
@@ -556,7 +643,13 @@ impl ReceiptLog {
         // The receipts file is opened here — before the permission loop — by the
         // component-wise walk, so the loop itself never opens a path.
         let file = match path {
-            Some(p) => Some(open_receipts_file(p)?),
+            // WO-317: include the requested path even when checking the opened file fails.
+            Some(p) if SSH_RECEIPT_IDENTITY.get().is_some() => Some(
+                open_receipts_file(p, true)
+                    .with_context(|| format!("cannot prepare SSH receipts {}", p.display()))?,
+            ),
+            // WO-317: preserve local append semantics and existing opener diagnostics.
+            Some(p) => Some(open_receipts_file(p, false)?),
             None => None,
         };
 
@@ -587,6 +680,15 @@ impl ReceiptLog {
             .name("bulwark-log-stderr".into())
             .spawn(move || stderr_writer_loop(stderr_rx, sc))
             .context("cannot spawn the receipt stderr writer thread")?;
+
+        // WO-317: keep the SSH file's accounting readable after this log has been dropped.
+        if let (Some(path), Some(_)) = (path, SSH_RECEIPT_IDENTITY.get()) {
+            // WO-317: one engine process opens one SSH file, so a second set cannot happen.
+            let _ = SSH_RECORD.set(SshRecord {
+                path: path.to_path_buf(),
+                counters: Arc::clone(&file_counters),
+            });
+        }
 
         Ok(ReceiptLog {
             file_tx: Some(file_tx),
@@ -763,6 +865,56 @@ fn stderr_warn(tx: &Option<SyncSender<String>>, counters: &SinkCounters, line: &
     }
 }
 
+// WO-317: what the engine needs at exit to say whether the SSH file is complete.
+struct SshRecord {
+    // WO-317: the same path the client announced.
+    path: PathBuf,
+    // WO-317: shared with the file writer, which may still be stalled.
+    counters: Arc<SinkCounters>,
+}
+
+// WO-317: outlives the gate's log, which is dropped before the engine exits.
+static SSH_RECORD: OnceLock<SshRecord> = OnceLock::new();
+
+// WO-317: one plain line for an incomplete file, and nothing for a complete one.
+fn record_loss_line(path: &Path, file: &SinkCounters) -> Option<String> {
+    // WO-317: read the closing flag first; every record precedes the summary in the queue.
+    let closed = file.closed.load(Ordering::SeqCst);
+    let written = file.written.load(Ordering::SeqCst);
+    let submitted = file.submitted.load(Ordering::SeqCst);
+    // WO-317: records still queued or in flight at exit are as lost as refused ones.
+    let dropped = submitted.saturating_sub(written);
+    if closed && dropped == 0 {
+        return None;
+    }
+    // WO-317: a file can hold every record and still lack its closing summary.
+    let summary = if closed { "written" } else { "missing" };
+    Some(format!(
+        "[bulwark] remote record is incomplete: submitted={submitted} written={written} \
+         dropped={dropped} summary={summary} path={}\n",
+        path.display()
+    ))
+}
+
+// WO-317: the remote engine calls this once, after the gate has drained its log.
+pub fn report_ssh_record_loss() {
+    let Some(record) = SSH_RECORD.get() else {
+        return;
+    };
+    let Some(line) = record_loss_line(&record.path, &record.counters) else {
+        return;
+    };
+    // WO-317: a stopped or hung-up stderr must neither hold nor panic the engine's exit.
+    let mut notice = std::thread::Builder::new()
+        .name("bulwark-record-notice".into())
+        .spawn(move || {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        })
+        .ok();
+    // WO-317: give it the same bound as the file drain, then leave it behind.
+    wait_bounded(&mut notice);
+}
+
 /// WO-258@v1: whether the running engine was launched under `--allow-user-
 /// writable-engine` (a root process started from a user-writable path). Set once
 /// per process by `cmd_run` before the gate starts; the summary line records it
@@ -826,19 +978,23 @@ fn file_writer_loop(
     stderr_counters: Arc<SinkCounters>,
     stderr_tx: Option<SyncSender<String>>,
 ) {
+    // WO-317: stall before consuming any slots so the injected queue capacity is deterministic.
     #[cfg(feature = "fault-injection")]
-    let block_forever = std::env::var_os("BULWARK_TEST_LOG_WRITER_BLOCK").is_some();
+    if file.is_some() && std::env::var_os("BULWARK_TEST_LOG_WRITER_BLOCK").is_some() {
+        loop {
+            std::thread::park();
+        }
+    }
     while let Ok(msg) = rx.recv() {
         match msg {
-            FileMsg::Line(json) => {
-                #[cfg(feature = "fault-injection")]
-                if block_forever {
-                    loop {
-                        std::thread::sleep(Duration::from_secs(3600));
-                    }
-                }
+            // WO-317: attach remote identity only to records written to the file.
+            FileMsg::Line(mut json) => {
                 match file.as_mut() {
                     Some(f) => {
+                        // WO-317: identity applies to the remote decision lines, outside the summary.
+                        if let Some(identity) = SSH_RECEIPT_IDENTITY.get() {
+                            identity.attach(&mut json);
+                        }
                         if writeln!(f, "{json}").is_ok() {
                             file_counters.written.fetch_add(1, Ordering::SeqCst);
                         } else {
@@ -856,8 +1012,15 @@ fn file_writer_loop(
                     // WO-155@v1: the summary is the audit trail's closing record;
                     // a failed final write or flush is warned through the bounded
                     // stderr path and counted, never silent.
-                    let wrote = writeln!(f, "{}", summary_json(&file_counters, &stderr_counters))
-                        .and_then(|_| f.flush());
+                    // WO-317: identify the closing counts with the same host and run as decisions.
+                    let mut summary = summary_json(&file_counters, &stderr_counters);
+                    if let Some(identity) = SSH_RECEIPT_IDENTITY.get() {
+                        identity.attach(&mut summary);
+                    }
+                    // WO-317: preserve the existing summary write and flush error handling.
+                    let wrote = writeln!(f, "{summary}").and_then(|_| f.flush());
+                    // WO-317: only a written closing summary makes the file finished.
+                    file_counters.closed.store(wrote.is_ok(), Ordering::SeqCst);
                     if let Err(e) = wrote {
                         stderr_warn(
                             &stderr_tx,
@@ -892,6 +1055,42 @@ mod tests {
     use super::*;
 
     // WO-3@v1: key the Linux permission gate to stable inode identity.
+    // WO-317: pin remote identity escaping and the per-decision wire shape.
+    #[test]
+    fn ssh_decision_serializes_host_and_run_id() {
+        // WO-317: cover escaping independently of the machine running the unit test.
+        let identity = SshReceiptIdentity {
+            host: "remote\"node".into(),
+            run_id: "0123456789abcdef0123456789abcdef".into(),
+        };
+        // WO-317: serialize an existing gate event with a failed kernel response.
+        let receipt = Receipt {
+            pid: 17,
+            dev: 2,
+            ino: 3,
+            decision: Decision::Unanswered,
+            path: "/protected",
+            ancestry: "agent(17)",
+            reason: "kernel response failed",
+            source: "response-fail",
+            would_deny: false,
+        };
+        // WO-317: use the same decision serializer and enrichment as the file writer.
+        let mut line = receipt.to_json_line();
+        identity.attach(&mut line);
+        assert_eq!(
+            human_decision_line(receipt.decision, &receipt),
+            "[bulwark] deny pid=17 dev=2 ino=3 path=/protected ancestry=agent(17)\n"
+        );
+        // WO-317: file decision JSON has the identity fields and no dispatch discriminator.
+        let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(record["host"], identity.host);
+        assert_eq!(record["run_id"], identity.run_id);
+        assert!(record["decision"].is_null());
+        assert_eq!(record["source"], "response-fail");
+        assert!(record.get("kind").is_none());
+    }
+
     #[test]
     fn json_line_has_expected_fields() {
         let r = Receipt {
@@ -1287,7 +1486,8 @@ mod tests {
         std::fs::create_dir_all(base.join("sub")).unwrap(); // replacement
 
         {
-            let mut f = open_receipts_file(std::path::Path::new("r.jsonl"))
+            // WO-317: this local opener fixture keeps append semantics.
+            let mut f = open_receipts_file(std::path::Path::new("r.jsonl"), false)
                 .expect("a relative receipts path must open in the real cwd");
             writeln!(f, "x").unwrap();
         }
@@ -1427,5 +1627,135 @@ mod tests {
             "the warning enqueued (not dropped)"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // WO-317: isolate process-global SSH identity and exercise the real fault-injected writer.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn ssh_receipt_stall_is_bounded_and_counted() {
+        // WO-317: a subprocess isolates the fault environment and catches a blocking regression.
+        if std::env::var_os("BULWARK_WO317_STALL_CHILD").is_none() {
+            // WO-317: run only this test with the writer parked before its first receive.
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "receipt::tests::ssh_receipt_stall_is_bounded_and_counted",
+                ])
+                .env("BULWARK_WO317_STALL_CHILD", "1")
+                .env("BULWARK_TEST_LOG_WRITER_BLOCK", "1")
+                .spawn()
+                .unwrap();
+            // WO-317: bound the test even if recording or Drop regresses to a blocking send.
+            let deadline = Instant::now() + WRITER_DRAIN_WAIT + Duration::from_secs(3);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("SSH receipt recording or teardown blocked");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        set_ssh_receipt_identity("0123456789abcdef0123456789abcdef").unwrap();
+        // WO-317: use a real file descriptor without provisioning system directories in a unit test.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        // WO-317: match production queue capacity and observe diagnostics without a terminal writer.
+        let (file_tx, file_rx) = sync_channel(LOG_QUEUE_CAPACITY);
+        // WO-317: capture both the full-queue warning and the final loss accounting.
+        let (stderr_tx, stderr_rx) = sync_channel(2);
+        // WO-317: keep references to the real file writer's delivery counters.
+        let file_counters = Arc::new(SinkCounters::default());
+        // WO-317: maintain independent terminal accounting.
+        let stderr_counters = Arc::new(SinkCounters::default());
+        // WO-317: use the actual writer loop under the injected stall.
+        let file_writer = std::thread::spawn({
+            // WO-317: share the production counters with the stalled consumer.
+            let fc = Arc::clone(&file_counters);
+            // WO-317: preserve the normal writer accounting inputs.
+            let sc = Arc::clone(&stderr_counters);
+            move || file_writer_loop(file_rx, Some(file), fc, sc, None)
+        });
+        // WO-317: exercise the production enqueue and Drop operations with SSH identity set.
+        let log = ReceiptLog {
+            file_tx: Some(file_tx),
+            stderr_tx: Some(stderr_tx),
+            file_counters: Arc::clone(&file_counters),
+            stderr_counters,
+            file_writer: Some(file_writer),
+            stderr_writer: None,
+        };
+
+        // WO-317: force more submissions than the stalled writer's queue can hold.
+        let extra = 17;
+        // WO-317: measure recording independently of the drain allowance.
+        let started = Instant::now();
+        for _ in 0..LOG_QUEUE_CAPACITY + extra {
+            log.route(Some("{}".into()), String::new());
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(file_counters.dropped.load(Ordering::SeqCst), extra as u64);
+        assert_eq!(file_counters.written.load(Ordering::SeqCst), 0);
+        // WO-317: ensure shutdown abandons the writer within the bound and accounts for its backlog.
+        let started = Instant::now();
+        drop(log);
+        assert!(started.elapsed() <= WRITER_DRAIN_WAIT + Duration::from_millis(500));
+        assert!(stderr_rx
+            .try_iter()
+            .any(|line| line.ends_with("summary skipped: sink blocked\n")));
+        // WO-317: the exit notice counts the queued backlog as well as the refused records.
+        let lost = LOG_QUEUE_CAPACITY + extra;
+        assert_eq!(
+            record_loss_line(Path::new("/r.jsonl"), &file_counters).unwrap(),
+            format!(
+                "[bulwark] remote record is incomplete: submitted={lost} written=0 \
+                 dropped={lost} summary=missing path=/r.jsonl\n"
+            )
+        );
+    }
+
+    // WO-317: a closed, loss-free file is silent; a refused record or no summary is not.
+    #[test]
+    fn record_loss_line_only_for_an_incomplete_file() {
+        // WO-317: drive the real writer to a written summary through a throwaway descriptor.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        // WO-317: one record followed by the closing message.
+        let (tx, rx) = sync_channel(2);
+        let counters = Arc::new(SinkCounters::default());
+        counters.submitted.store(1, Ordering::SeqCst);
+        tx.send(FileMsg::Line("{}".into())).unwrap();
+        tx.send(FileMsg::Summary).unwrap();
+        drop(tx);
+        file_writer_loop(
+            rx,
+            Some(file),
+            Arc::clone(&counters),
+            Arc::new(SinkCounters::default()),
+            None,
+        );
+        assert_eq!(record_loss_line(Path::new("/r.jsonl"), &counters), None);
+
+        // WO-317: a record refused by a full queue survives a later written summary.
+        counters.submitted.store(2, Ordering::SeqCst);
+        assert_eq!(
+            record_loss_line(Path::new("/r.jsonl"), &counters).unwrap(),
+            "[bulwark] remote record is incomplete: submitted=2 written=1 dropped=1 \
+             summary=written path=/r.jsonl\n"
+        );
+
+        // WO-317: every record written but no closing summary is still unfinished.
+        counters.submitted.store(1, Ordering::SeqCst);
+        counters.closed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            record_loss_line(Path::new("/r.jsonl"), &counters).unwrap(),
+            "[bulwark] remote record is incomplete: submitted=1 written=1 dropped=0 \
+             summary=missing path=/r.jsonl\n"
+        );
     }
 }

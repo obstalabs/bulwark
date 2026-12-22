@@ -30,6 +30,12 @@
   <receipts>` summarises any receipts file (opens, distinct files, would-deny paths,
   credential-store paths, most opened files, suggested `--protect` set).
 
+<!-- WO-317: document the two fields attached by the remote consent file sink. -->
+| Field | Meaning |
+|---|---|
+| `host` | Remote engine's `uname` nodename on SSH file-decision receipts and the closing summary. |
+| `run_id` | 32 lowercase hexadecimal digits identifying the SSH run and its remote JSONL file. Included on decisions and the closing summary. |
+
 ## Live demo
 
 ```
