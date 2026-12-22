@@ -93,7 +93,7 @@ sudo bulwark run --protect <path> -- <agent>
 
 | You see | Cause | Fix |
 |---|---|---|
-| `sudo: bulwark: command not found` (right after `brew install`) | `sudo` uses a locked-down `secure_path` that does **not** include Homebrew's bin (`/opt/homebrew/bin` on Apple Silicon, `/usr/local/bin` on Intel), so it can't find the CLI. | Run by full path: `sudo "$(which bulwark)" doctor`. For `run` with a Homebrew-installed agent (e.g. a Node-based CLI), also carry your PATH so the agent's runtime is found: `sudo env "PATH=$PATH" "$(which bulwark)" run --protect <path> -- <agent>`. (Plain `sudo -E` does **not** fix the command lookup — it preserves env vars but still resolves the command via `secure_path`.) |
+| `sudo: bulwark: command not found` (right after `brew install`) | `sudo` uses a locked-down `secure_path` that does **not** include Homebrew's bin (`/opt/homebrew/bin` on Apple Silicon, `/usr/local/bin` on Intel), so it can't find the CLI. | Run by full path: `sudo "$(which bulwark)" doctor`. `run` as root refuses the Homebrew copy: install a root-owned one once with `sudo "$(which bulwark)" install-root` and use the path it prints. With a Homebrew-installed agent (e.g. a Node-based CLI), also carry your PATH so the agent's runtime is found: `sudo env "PATH=$PATH" <installed> run --protect <path> -- <agent>`. (Plain `sudo -E` does **not** fix the command lookup — it preserves env vars but still resolves the command via `secure_path`.) |
 | `es_new_client failed: 4` and `ES edge exited before readiness: exit status: 66` | The launching terminal lacks **Full Disk Access** (`ERR_NOT_PERMITTED`). | Grant FDA to the terminal app (System Settings → Privacy & Security → Full Disk Access), **fully quit + reopen** it. If still failing under `sudo`, grant FDA to the shell binary or use `sudo -i`. |
 | `... is not an executable file` with a `~` in the path | The shell didn't expand `~` (it stays literal inside double quotes). | Use `$HOME` instead of `~` inside quotes, or don't quote the path. With a packaged install you normally don't set this at all (the CLI finds the gate automatically). |
 | `cat: <file>: No such file or directory` | The file you tried to read **doesn't exist** — this is not a gate result. | Test `--protect` against a file that actually exists. A gate denial reads `Operation not permitted`, not `No such file`. |
@@ -103,8 +103,10 @@ sudo bulwark run --protect <path> -- <agent>
 ## The 30-second sanity check
 
 ```sh
-sudo bulwark doctor                    # every line [ok]; FDA advisory is fine
-sudo bulwark run --protect ~/.ssh -- bash -c 'cat ~/.ssh/<a-real-key> 2>&1 | head -1'
+sudo "$(which bulwark)" install-root   # once; <installed> = the path it prints
+sudo <installed> doctor                # every line [ok]; FDA advisory is fine
+echo decoy > /tmp/bulwark-decoy        # a throwaway file, never a real key
+sudo <installed> run --protect /tmp/bulwark-decoy -- bash -c 'cat /tmp/bulwark-decoy'
 # expect:  ... Operation not permitted
 ```
 

@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.
 <!-- WO-209@v1: bound how long the remote tree outlives a stopped or lost dispatch. -->
 - `bulwark ssh` ends the supervised remote tree within 25 seconds of a local stop (SIGTERM, SIGINT, SIGHUP or SIGKILL) or a cut or silent link, in both PTY and streamed consent dispatches.
+<!-- WO-320: record the corrected receipt and privileged-run examples. -->
+- The receipt and privileged-run examples now obey the path checks: receipts go to a root-owned directory, root runs use a root-owned copy, and the notes state which macOS checks are in 0.12.0.
 <!-- WO-318: record the corrected manual install and engine-ownership text. -->
 - The documented manual Linux install now works as printed: it names the directory the archive extracts into and verifies the checksum first. The containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
 

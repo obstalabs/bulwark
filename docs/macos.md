@@ -123,6 +123,11 @@ export BULWARK_MACOS_ES_GATE="$PWD/bulwark_es_gate.app/Contents/MacOS/bulwark_es
 The edge bundle must carry `com.apple.developer.endpoint-security.client`, be
 signed, notarized, stapled, and launched from a terminal with Full Disk Access.
 
+A self-built pair is for development. `bulwark install-root` refuses a gate that the
+release team did not sign, and by default a root `run` or `launch` refuses a CLI or
+gate that a non-root user can replace. For the privileged runs below, use the
+released package.
+
 <!-- WO-276: explain which destination permissions the checks cover and where trust begins. -->
 `bulwark install-root` and the root-path refusal check for root ownership, group
 or other write mode bits on files and directories, and macOS ACL write grants to
@@ -137,7 +142,8 @@ team `NX2ATXN74T` and bundle identifier `dev.obstalabs.bulwark.es-gate`. If sign
 verification fails, it removes the installed bundle and reports the error.
 
 <!-- WO-284: document the startup signature check and the ownership waiver's scope. -->
-Before starting the gate, `bulwark run` and `bulwark launch` apply the same strict
+Not in 0.12.0 (there only `bulwark install-root` verifies the gate): from the next
+release, before starting the gate, `bulwark run` and `bulwark launch` apply the same strict
 signature check to the app bundle containing the resolved gate executable.
 `--allow-user-writable-engine` waives only the ownership and writability checks.
 There is no switch that relaxes the signature requirement: a gate you build and
@@ -177,11 +183,24 @@ each artifact. The x86_64 tarball and `.pkg` are built from the same tag commit
 and signed with the same identity, but are not hardware-sealed; their binding is
 to that tag commit only.
 
+## Install the released package for privileged runs
+
+```sh
+brew install obstalabs/tap/bulwark
+sudo "$(command -v bulwark)" install-root
+```
+
+`install-root` prints the path used below as `<installed>` (by default
+`/usr/local/libexec/bulwark/<version>/bulwark`); if it says that version already
+exists, that path is the one to use. The release tarball works the same way: run
+`sudo ./bulwark install-root` in the unpacked directory. The `.pkg` carries only the
+CLI, not the gate bundle, so it is not enough on its own.
+
 ## Preflight
 
 ```sh
-sudo -E ../target/debug/bulwark doctor
-sudo -E ../target/debug/bulwark doctor --format json
+sudo <installed> doctor
+sudo <installed> doctor --format json
 ```
 
 `doctor` fails when the OS, root privilege, ES edge path, executable bit, or ES
@@ -190,10 +209,14 @@ only proves it when `es_new_client` starts.
 
 ## Static deny-list run
 
+Receipts need a root-owned directory.
+
 ```sh
-sudo -E ../target/debug/bulwark run \
+sudo install -d -m 0755 /private/var/bulwark/receipts
+
+sudo <installed> run \
   --protect "$HOME/.ssh" \
-  --receipts macos-receipts.jsonl \
+  --receipts /private/var/bulwark/receipts/run.jsonl \
   -- /bin/bash -c 'cat "$HOME/.ssh/id_ed25519"'
 ```
 
@@ -202,8 +225,8 @@ reading the same file is unaffected because Bulwark only governs the tree it
 launches.
 
 ```sh
-../target/debug/bulwark audit macos-receipts.jsonl
-../target/debug/bulwark audit macos-receipts.jsonl --format json
+sudo <installed> audit /private/var/bulwark/receipts/run.jsonl
+sudo <installed> audit /private/var/bulwark/receipts/run.jsonl --format json
 ```
 
 ## Consent (platform divergence)
@@ -247,16 +270,16 @@ mkdir -p /tmp/bulwark-allowed /tmp/bulwark-denied
 echo ok >/tmp/bulwark-allowed/readme.txt
 echo no >/tmp/bulwark-denied/secret.txt
 
-sudo -E ../target/debug/bulwark run \
+sudo <installed> run \
   --deny-all \
-  --allow /tmp/bulwark-allowed/** \
+  --allow '/tmp/bulwark-allowed/**' \
   -- /bin/bash -c 'cat /tmp/bulwark-allowed/readme.txt; cat /tmp/bulwark-denied/secret.txt'
 ```
 
 Only the grant plus the printed macOS runtime base set are readable:
 
 ```sh
-../target/debug/bulwark base-set
+bulwark base-set
 ```
 
 <!-- WO-137@v1: symlinks are not followed by the grant snapshot; hardlinks are inode grants. -->

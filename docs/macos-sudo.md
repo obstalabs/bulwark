@@ -23,8 +23,8 @@ the offending path. Install a root-owned copy once with `sudo bulwark install-ro
 and run root via the path it prints.
 
 (The check looks at the binary's owner and its group/other write bits, plus every
-ancestor directory. A macOS **extended ACL** granting write is not yet detected —
-that is a known gap.)
+ancestor directory. From 0.12.0 a macOS **extended ACL** granting write to a
+non-root principal is refused too.)
 
 ## Why **not** passwordless sudo (`NOPASSWD`) — the important part
 

@@ -36,9 +36,13 @@ Dispatch an agent to investigate a ClickHouse problem with read access to the
 **logs only** — never the data directory, never credentials.
 
 ```sh
-bulwark run --deny-all \
+# Receipts need a root-owned directory; /tmp, a home or a runner directory is
+# refused before the agent starts.
+sudo install -d -m 0755 /var/lib/bulwark/receipts
+
+sudo bulwark run --deny-all \
   --allow '/var/log/clickhouse-server/**' \
-  --receipts /tmp/triage-receipts.jsonl \
+  --receipts /var/lib/bulwark/receipts/triage.jsonl \
   -- triage-agent --investigate "query timeouts on shard 3"
 ```
 
@@ -53,7 +57,7 @@ What the agent cannot do — denied, recorded in the receipts:
 - ❌ read `/etc/clickhouse-server/users.xml` or any credential file
 - ❌ read `~/.ssh`, `~/.aws`, `/etc/shadow`, another database's files
 
-Every decision is in the receipt log (`bulwark audit /tmp/triage-receipts.jsonl`)
+Every decision is in the receipt log (`sudo bulwark audit /var/lib/bulwark/receipts/triage.jsonl`)
 with the process chain, the path, and allow/deny — so you have proof of exactly
 what the agent reached.
 
@@ -62,11 +66,16 @@ what the agent reached.
 ```yaml
 - name: Triage under Bulwark
   run: |
+    # not $RUNNER_TEMP: the runner owns it, and the run is refused
+    sudo install -d -m 0755 /var/lib/bulwark/receipts
     sudo bulwark run --deny-all \
       --allow '${{ github.workspace }}/logs/**' \
-      --receipts "$RUNNER_TEMP/receipts.jsonl" \
+      --receipts /var/lib/bulwark/receipts/ci.jsonl \
       -- ./triage-agent
 ```
+
+The receipts file belongs to root; copy it out with `sudo cat` if a later step
+needs it.
 
 ## Generic CI / shell
 
