@@ -27,7 +27,7 @@ read — see "What this does NOT do" for the one rule that makes that safe.
 On Linux (the static musl build runs on any distribution):
 
 ```bash
-V=<version>   # the release number without the "v", for example 0.12.0
+V=<version>   # the release number without the "v", for example 0.13.0
 B=bulwark-$V-$(uname -m)-unknown-linux-musl   # x86_64 or aarch64
 curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.tar.gz
 curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.tar.gz.sha256

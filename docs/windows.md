@@ -120,7 +120,7 @@ working guest took us under ten minutes, most of it the image download.
    its published checksum:
 
    ```sh
-   V=0.12.0; B=bulwark-$V-x86_64-unknown-linux-gnu.tar.gz
+   V=0.13.0; B=bulwark-$V-x86_64-unknown-linux-gnu.tar.gz
    curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B
    curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.sha256
    sha256sum -c $B.sha256
