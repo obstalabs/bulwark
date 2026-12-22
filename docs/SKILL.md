@@ -93,7 +93,7 @@ process tree are denied at the kernel (EPERM) before any bytes reach the reader.
 - `--consent <static|socket|remote>` — deny by default; mid-run operator grants on Linux
 - `--deny-all` `--allow <GLOB>` — default-deny allowlist mode (CI/dispatch)
 - `--hardened` — enforce the allowlist as a Linux Landlock floor (crash-safe)
-- `--receipts <FILE>` — append one JSON-line receipt per decision
+- `--receipts <FILE>` — append one JSON-line receipt per decision; its directory and every ancestor must be root-owned and not group/other-writable (sticky ancestors excepted, never the file's own directory), or nothing is run. The file is root-only: read it with `sudo`
 
 **Exit codes:**
 - 0: the supervised command exited 0

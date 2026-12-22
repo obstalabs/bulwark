@@ -123,11 +123,17 @@ sudo <installed> report /var/lib/bulwark/watch/<file>.jsonl
 Then enforce:
 
 ```sh
+# Receipts need a root-owned directory; /tmp and your home are refused.
+sudo install -d -m 0755 /var/lib/bulwark/receipts
+
 # Deny the supervised command any read of files under ~/.ssh, by inode.
 sudo <installed> run \
   --protect ~/.ssh \
-  --receipts /tmp/bulwark-receipts.jsonl \
-  -- bash -c 'cat ~/.ssh/id_ed25519'   # -> cat: Permission denied
+  --receipts /var/lib/bulwark/receipts/run.jsonl \
+  -- bash -c 'cat ~/.ssh/id_ed25519'   # -> cat: Operation not permitted
+
+# The receipts file belongs to root.
+sudo <installed> audit /var/lib/bulwark/receipts/run.jsonl
 ```
 
 A benign-named symlink to a protected file is still denied — the decision is by
@@ -142,7 +148,10 @@ bulwark run --protect <PATH> [--protect <PATH>...] [--receipts <FILE>] -- <CMD>.
 - `--protect <PATH>` — protect a file or directory by inode (directories expand
   to their immediate entries' inodes at launch). Repeatable, at least one
   required.
-- `--receipts <FILE>` — append one JSON-line receipt per decision.
+- `--receipts <FILE>` — append one JSON-line receipt per decision. The file's
+  directory and every directory above it must be root-owned and not writable by
+  group or others (a sticky ancestor such as `/tmp` may sit higher up, never as
+  the file's own directory). Otherwise nothing is run.
 - everything after `--` is the supervised command.
 
 Receipts are JSON lines:

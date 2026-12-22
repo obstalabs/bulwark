@@ -120,7 +120,7 @@ working guest took us under ten minutes, most of it the image download.
    its published checksum:
 
    ```sh
-   V=0.11.0; B=bulwark-$V-x86_64-unknown-linux-gnu.tar.gz
+   V=0.12.0; B=bulwark-$V-x86_64-unknown-linux-gnu.tar.gz
    curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B
    curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.sha256
    sha256sum -c $B.sha256
@@ -143,9 +143,11 @@ working guest took us under ten minutes, most of it the image download.
 7. **Run the agent under the gate.** Name what it must not read:
 
    ```sh
+   # receipts need a root-owned directory; your home is refused
+   sudo install -d -m 0755 /var/lib/bulwark/receipts
    sudo env HOME=$HOME bulwark run \
      --protect /srv/keys \
-     --receipts ~/receipts.jsonl \
+     --receipts /var/lib/bulwark/receipts/run.jsonl \
      -- <your agent command>
    ```
 
@@ -157,7 +159,7 @@ working guest took us under ten minutes, most of it the image download.
    writes there itself.
    A read of a protected file fails inside the agent with
    `Operation not permitted`; the gate prints a `deny` line and writes a receipt.
-   The receipts file belongs to root, so read it with `sudo cat ~/receipts.jsonl`:
+   The receipts file belongs to root, so read it with `sudo cat /var/lib/bulwark/receipts/run.jsonl`:
 
    ```json
    {"ts_ms":1794807762472,"pid":1258,"dev":2049,"ino":133454,"decision":"deny","source":"static","path":"/srv/keys/deploy.key","ancestry":"cat(1258) <- sh(1257) <- bulwark(1252) <- sudo(1248) <- bash(1204) <- sshd-session(1203) <- sshd-session(1183) <- sshd(790)","reason":"denied"}
