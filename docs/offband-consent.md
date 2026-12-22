@@ -6,7 +6,8 @@
 
 The interactive consent layer deferred from WO-3. A protected open by the
 supervised tree is held at the kernel while the operator is asked over a channel
-the agent has no descriptor on; the agent only ever sees `EPERM` or success.
+the agent has no descriptor on; the agent only ever sees `EPERM` or success. (That is
+Linux; on macOS the verdicts are collected at startup, see [macOS](macos.md).)
 
 **Bulwark owns its native channel** (operator correction 2026-06-03: a standalone
 AGPL install cannot hard-depend on the proprietary nr-pro/hivebus stack). The
@@ -31,7 +32,7 @@ single Unix user a secret the operator client can read, the agent can read too â
 peer-credential rejection is the correct, forgery-proof guard. The socket node
 is `0600` and chowned to the invoking user (`SUDO_UID`), inside a root-owned
 `0711` directory. **Root always uses `/run/bulwark/consent.sock` on Linux
-(`/var/run/bulwark` on macOS), regardless of `$XDG_RUNTIME_DIR`**; a non-root run
+(`/private/var/bulwark/consent.sock` on macOS), regardless of `$XDG_RUNTIME_DIR`**; a non-root run
 uses `$XDG_RUNTIME_DIR/bulwark-consent.sock`, else `/tmp/bulwark-consent.sock`.
 So the operator (not just root) can answer while no other user can reach or
 replace the node. Every chmod/chown goes through an

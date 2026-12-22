@@ -14,8 +14,8 @@ Bulwark is an OS-level read gate for running AI coding agents on a developer
 machine. Launch an agent under it; when any process in its tree tries to `open()`
 a protected file, Bulwark applies a policy before the bytes reach the agent: deny,
 allow, or ask for consent. On Linux it uses fanotify permission events; on macOS,
-Endpoint Security. Hardened mode adds a Landlock floor so protected paths stay
-denied even if the userspace gate dies.
+Endpoint Security. `--hardened` (Linux) is a separate mode: a Landlock allow-list
+floor on the agent itself, with no userspace gate whose death could widen access.
 
 [![CI](https://github.com/obstalabs/bulwark/actions/workflows/ci.yml/badge.svg)](https://github.com/obstalabs/bulwark/actions/workflows/ci.yml)
 ![platform](https://img.shields.io/badge/platform-Linux%20%26%20macOS-blue)
@@ -45,8 +45,8 @@ lets the kernel enforce the answer:
   written in or whoever ships it.
 - **Decided by inode.** Renames, symlinks and hard links reach the same verdict
   ([docs/containment-boundaries.md](docs/containment-boundaries.md)).
-- **Crash-safe on Linux.** With `--hardened`, killing the supervisor does not
-  widen what the agent can read ([docs/hardened-mode.md](docs/hardened-mode.md)).
+- **Crash-safe on Linux.** With `--hardened` there is no supervisor to kill, so
+  nothing can widen what the agent can read ([docs/hardened-mode.md](docs/hardened-mode.md)).
 - **Approval from your machine.** Consent travels off-band; the agent cannot
   answer its own prompt ([docs/offband-consent.md](docs/offband-consent.md)).
 - **A receipt for every decision.** The file, the verdict and the process chain
@@ -77,14 +77,14 @@ prompt the agent can be talked past.
 - **Not protection for secrets already inside the allowed workspace.** Bulwark
   bounds what the tree can *reach*, not what it already holds.
 - **Not protection against an unwrapped process.** Only the tree launched under
-  `bulwark run` is gated — including work the agent *delegates* to a separate daemon.
+  Bulwark is gated; work the agent *delegates* to a separate daemon is not.
   An agent that calls `docker run` hands the read to `dockerd` (a different tree), so it
   is not gated; the standard rule applies — don't give a confined agent a root-equivalent
   socket. The full tested boundary is in
   [docs/containment-boundaries.md](docs/containment-boundaries.md).
 
 One mechanism — gate the `open()` — with a few policies layered over it
-(deny-list, allow-list, consent, a crash-safe hardened floor).
+(deny-list, allow-list, consent), and a separate crash-safe hardened floor.
 
 ## Philosophy
 
@@ -145,9 +145,11 @@ inode, so the name cannot lie.
 bulwark run --protect <PATH> [--protect <PATH>...] [--receipts <FILE>] -- <CMD>...
 ```
 
-- `--protect <PATH>` — protect a file or directory by inode (directories expand
-  to their immediate entries' inodes at launch). Repeatable, at least one
-  required.
+- `--protect <PATH>` — protect a file or directory by inode. A directory is walked
+  at launch (up to 64 levels and 200,000 entries); on Linux what lies beyond that,
+  or is created there later, is covered too, on macOS it is not. Repeatable.
+  With no `--protect`, policy file or `--profile`, the built-in default profile
+  applies; `--deny-all` and `--hardened` take `--allow` instead.
 - `--receipts <FILE>` — append one JSON-line receipt per decision. The file's
   directory and every directory above it must be root-owned and not writable by
   group or others (a sticky ancestor such as `/tmp` may sit higher up, never as
@@ -170,8 +172,8 @@ bulwark run --protect <path> -- <cmd>
       ├── fork/exec <cmd>                                     [gate.rs]
       └── event loop:
             open() by tree  ──►  kernel pauses the open
+                                  in supervised tree?             [cgroup.rs, proctree.rs]
                                   fstat(event fd) -> (dev, ino)   [gate.rs]
-                                  in supervised tree?             [proctree.rs]
                                   inode protected?                [protect.rs]
                                     yes -> FAN_DENY (EPERM)
                                     no  -> FAN_ALLOW
@@ -182,8 +184,9 @@ bulwark run --protect <path> -- <cmd>
 
 - **Deny-list (default):** protect specific paths; everything else is allowed.
   With `--consent socket`, a protected open is held and an operator answers
-  off-band (allow-once / allow-session / deny / deny-forever). Without it,
-  protected opens are denied.
+  off-band (allow-once / allow-session / deny / deny-forever). On macOS the
+  verdicts are asked once at startup instead. Without it, protected opens are
+  denied.
   <!-- WO-145@v2: no single home is ever guessed for a policy entry. -->
   A policy entry (the default profile, a `Bulwark.toml` `[protected]` section,
   a launch profile's `protect`) is either an absolute path, protected exactly
@@ -204,7 +207,7 @@ See [docs/modes-and-wrapping.md](docs/modes-and-wrapping.md).
 
 Tree membership is decided by control-group membership (Linux) or a process set
 tracked from kernel fork/exec/exit events (macOS), recorded when each process is
-created — not by walking the parent chain at read time. So a descendant that
+created — the parent chain walked at read time is only a fallback. So a descendant that
 deliberately orphans itself with a double-`fork()` is still attributed to the
 tree and gated, rather than escaping by shedding its parent link. The tested
 matrix is in [docs/containment-boundaries.md](docs/containment-boundaries.md).
@@ -238,7 +241,8 @@ writes, so an agent rewriting its own policy is caught on the next launch).
 
 A tainted run denies protected reads by default and, in socket mode, bypasses the
 allow-session cache so every protected open is decided fresh — no pre-taint grant
-survives. The taint is sticky and persists across restarts until an operator
+survives (on macOS the verdicts are asked fresh at startup, and a session grant
+given then applies for that run). The taint is sticky and persists across restarts until an operator
 reviews the audit receipt (`source: "integrity"`) and acknowledges it:
 
 ```sh
@@ -266,7 +270,8 @@ as plainly as the ones it does — see **Known limitations** below and
 - **Reads, not consequences.** Bulwark gates file opens; it does not stop use of
   data already read, environment-variable credentials, or network exfiltration.
   Pair it with an egress control.
-- **The supervised tree is reaped on supervisor death.** If `bulwark run` is
+- **The supervised tree is reaped on supervisor death (Linux).** macOS has no such
+  watcher ([docs/macos.md](docs/macos.md)). If `bulwark run` is
   `SIGKILL`ed or crashes, a watcher process kills the run's cgroup (`cgroup.kill`,
   or a `cgroup.freeze` + per-process `SIGKILL` sweep where `cgroup.kill` is
   absent) so the agent cannot outlive the gate; in the native mode Bulwark
@@ -289,8 +294,8 @@ as plainly as the ones it does — see **Known limitations** below and
   of a directory copies every child without opening it, so per-inode checks would
   never run; the macOS gate refuses the clone outright, so `cp -cR` of an
   unprotected tree under a supervised agent fails with a receipt.
-- Requires root (`CAP_SYS_ADMIN` for fanotify; Endpoint Security privilege on
-  macOS; Landlock for `--hardened`).
+- The gate requires root (`CAP_SYS_ADMIN` for fanotify; Endpoint Security privilege
+  on macOS). `--hardened` (Linux, Landlock) can be launched without it.
 - **No native Windows.** Bulwark runs inside a Linux guest on a Windows host (a Hyper-V VM first, a dedicated WSL2 distribution as a convenience profile); an agent started natively on Windows is not gated. See [docs/windows.md](docs/windows.md).
 
 ## Roadmap
