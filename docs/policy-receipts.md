@@ -1,5 +1,101 @@
 # WO-5 — Policy + receipts: evidence
 
+<!-- WO-316: describe the wire fields and attribute each source value to its platform writer. -->
+## Receipt format
+
+Receipts are newline-delimited JSON. Decision records describe the activity
+seen by the gate or an integrity incident reported by its supervisor. Rust
+writers also emit metadata records for delivery accounting and dispatch.
+
+### Linux fields
+
+| Field | Meaning |
+|---|---|
+| `ts_ms` | Wall-clock milliseconds since the Unix epoch. Null on a clock error. |
+| `clock_error` | Present with value `true` when the timestamp cannot be read as a duration since the epoch. Omitted on success. |
+| `pid` | PID of the opener or, for a taint record, the supervisor. |
+| `dev`, `ino` | Device and inode of the opened object. Both are zero when the inode is unavailable or the record describes a taint. |
+| `decision` | `allow` or `deny` as accepted by the kernel for an open, or null when both response writes failed. A taint record uses `deny`. |
+| `source` | Decision attribution from the Linux source table. |
+| `path` | Observed path, `?` if the open cannot be identified, or empty for a taint. |
+| `ancestry` | Rendered process chain, empty for a taint. |
+| `reason` | Human-readable decision or incident detail. |
+| `would_deny` | Present with value `true` when the watch policy would deny the open under `run`. |
+| `ancestry_truncated` | Present with value `true` when the ancestry walk reached its depth cap with another parent left to visit. |
+| `path_lossy` | Present with value `true` when invalid UTF-8 in the observed path was replaced. |
+| `path_unlinked` | Present with value `true` when the kernel's observed path ends with ` (deleted)`, which remains in `path`. |
+| `kind` | Metadata discriminator. `summary` records delivery accounting and `hivebus_dispatch` records a key handoff. Decision records omit it. |
+| `file`, `stderr` | Summary counters for each sink: `state`, `submitted`, `written`, and `dropped`. |
+| `host` | Remote engine's `uname` nodename on SSH file-decision receipts and the closing summary. |
+| `run_id` | 32 lowercase hexadecimal digits identifying the SSH run and its remote JSONL file. Included on decisions and the closing summary. |
+| `engine_unverified` | Summary marker present with value `true` when engine verification was waived. |
+| `target`, `worker_pub_fingerprint`, `architect_pub_fingerprint`, `worker_uid` | Dispatch target, public-key fingerprints and dropped worker UID. Unavailable fingerprints and UID are null. |
+
+### Linux sources
+
+| Source | Meaning | Writer |
+|---|---|---|
+| `""` | In-tree open of an unprotected object in deny-list mode. | `src/gate.rs` (`decide_denylist`) |
+| `allowlist` | The allow-list policy permitted the open or denied it by default. | `src/gate.rs` (`decide`) |
+| `cache` | Consent came from a stored verdict or grant. | `src/gate.rs` (`answer_deferred`), using `src/consent.rs` and `src/remote.rs` |
+| `channel-error` | A consent channel failure denied the open. A consent wait interrupted by shutdown is recorded as `channel-error` and still denies. | `src/gate.rs` (`answer_deferred`), using `src/socket.rs` |
+| `fstat-fail` | The in-tree open was denied because its event descriptor could not be statted. | `src/gate.rs` (`decide`) |
+| `integrity` | The Linux run is tainted, for example after an unclean restart or a change to policy or protected object identity. Protected reads require fresh consent. | `src/main.rs` (`cmd_run`) |
+| `malformed-verdict` | The socket supplied an invalid verdict and the open was denied. | `src/gate.rs` (`answer_deferred`), using `src/socket.rs` |
+| `operator` | A fresh operator verdict decided the open. | `src/gate.rs` (`answer_deferred`), using `src/socket.rs` |
+| `response-fail` | Both fanotify response writes failed. The decision is null and the reason carries the intended verdict and its source. | `src/gate.rs` (`respond_and_record`, `answer_deferred`) |
+| `shutdown` | The gate denied the open while draining during shutdown. | `src/gate.rs` (`drain_and_deny`, `decide_denylist`) |
+| `static` | The gate denied without prompting, including when the consent worker was unavailable or its queue was full. | `src/gate.rs` (`decide_denylist`, `answer_deferred`), using `src/consent.rs` for static consent |
+| `timeout` | The consent wait or queue budget expired, so the gate denied. The worker also uses this label when it drains queued requests on shutdown or channel close, and the remote provider uses it when it has no grant. | `src/gate.rs` (`consent_thread`, `answer_deferred`), using `src/socket.rs` or `src/remote.rs` |
+| `watch` | Shadow policy evaluation requested an allow and marked opens that `run` would deny. | `src/gate.rs` (`decide`) |
+
+If a fanotify allow write fails and the deny retry succeeds, the receipt keeps
+the original source and records the delivered denial. Consent labels are
+mapped to these values by `Source::receipt_source` in `src/consent.rs`.
+
+<!-- WO-316: account for the shared supervisor taint receipt as well as an ES edge crash. -->
+### macOS fields
+
+| Field | Meaning |
+|---|---|
+| `ts_ms` | Wall-clock milliseconds since the Unix epoch. A Rust-written record can use null on a clock error. |
+| `clock_error` | Rust-written records include this with value `true` on a clock error and omit it on success. |
+| `host` | Host label emitted by the Swift Endpoint Security gate. |
+| `pid` | PID of the requesting process or, for an ES crash record, the supervised child. A taint record uses the supervisor PID. |
+| `dev`, `ino` | Device and inode of the event object. Both are zero for an ES crash or taint record. |
+| `decision` | `allow` or `deny`. On a kernel response error, the Swift gate records the intended answer. The supervisor records an ES crash or taint as `deny`. |
+| `source` | Decision attribution from the macOS source table. |
+| `path`, `ancestry` | Observed path and rendered process chain. Both are empty for an ES crash or taint record. |
+| `reason` | Human-readable decision or incident detail. |
+| `kind` | Rust metadata discriminator. `summary` records delivery accounting and `hivebus_dispatch` records a key handoff. Decision records omit it. |
+| `file`, `stderr` | Rust summary counters for each sink: `state`, `submitted`, `written`, and `dropped`. |
+| `engine_unverified` | Rust summary marker present with value `true` when engine verification was waived. |
+| `target`, `worker_pub_fingerprint`, `architect_pub_fingerprint`, `worker_uid` | Rust dispatch target, public-key fingerprints and dropped worker UID. Unavailable fingerprints and UID are null. |
+
+<!-- WO-316: attribute the two macOS integrity events to their individual writers. -->
+### macOS sources
+
+The Rust writers can only emit sources declared in `src/receipt/source.rs`, and
+a test holds both source tables to that list. The Swift gate writes its own
+receipts, so its labels are listed there by hand. A test holds a copy of every
+line in `es_gate.swift` that contains the word `source` and fails when one
+changes, so that a person reviews the list and this table. It does not understand
+Swift, and it does not see a label set on a line without that word.
+`bulwark audit` shows any label it does not know exactly as recorded.
+
+| Source | Meaning | Writer |
+|---|---|---|
+| `""` | In-tree access to an unprotected object in deny-list mode. | `macos-es-proof/es_gate.swift` (`decideFile`, `AUTH_EXCHANGEDATA`) |
+| `allowlist` | Allow-list decision, including directory traversal allows, default denials and directory clone denials. | `macos-es-proof/es_gate.swift` (`decideFile` and vnode-copy handlers) |
+| `cache` | A session grant allowed access to the protected inode. | `macos-es-proof/es_gate.swift` (`decideFile`) |
+| `edge-error` | The ES gate failed to deliver a kernel response, or denied protected access because it could not establish ancestry. | `macos-es-proof/es_gate.swift` (`AUTH_OPEN`, `respondAuthResult`, `decideFile`) |
+| `integrity` | The supervisor detected an abnormal Endpoint Security edge exit and failed the run, or recorded an integrity taint after an unclean restart or a change to policy or protected object identity. | `src/gate_macos.rs` (`record_edge_death`) for edge exit, `src/main.rs` (`cmd_run`) for taint |
+| `operator` | A one-time operator grant allowed access to the protected inode. | `macos-es-proof/es_gate.swift` (`decideFile`) |
+| `outside-tree` | The gate allowed access for a process classified outside the supervised tree. | `macos-es-proof/es_gate.swift` (`decideFile`, `AUTH_EXCHANGEDATA`) |
+| `static` | Deny-list mode denied in-tree access without a matching grant, protected overwrites or exchanges, or directory clones. | `macos-es-proof/es_gate.swift` (`decideFile` and vnode-copy handlers) |
+
+## Original policy rollout
+
 **Target:** Debian 13 arm64, kernel 6.12.74. **Date:** 2026-06-03.
 
 ## Verification gates
@@ -24,17 +120,11 @@
   <glob>` / `bulwark deny <glob>` mutate the policy; `bulwark audit <receipts>`
   renders the log; `bulwark check <path>` reports the policy decision.
 <!-- WO-240@v1: document the one additive receipt field shadow mode writes. -->
-- **`bulwark watch`** (Linux) writes the same receipts with `"source":"watch"` and every
-  decision `allow`. An open the selected policy would deny under `run` adds
+- **`bulwark watch`** (Linux) requests `allow` for every open and normally writes `"source":"watch"`.
+  An open the selected policy would deny under `run` adds
   `"would_deny":true`; the field is absent on every other receipt. `bulwark report
   <receipts>` summarises any receipts file (opens, distinct files, would-deny paths,
   credential-store paths, most opened files, suggested `--protect` set).
-
-<!-- WO-317: document the two fields attached by the remote consent file sink. -->
-| Field | Meaning |
-|---|---|
-| `host` | Remote engine's `uname` nodename on SSH file-decision receipts and the closing summary. |
-| `run_id` | 32 lowercase hexadecimal digits identifying the SSH run and its remote JSONL file. Included on decisions and the closing summary. |
 
 ## Live demo
 

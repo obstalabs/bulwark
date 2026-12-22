@@ -4671,7 +4671,8 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
             path: "",
             ancestry: "",
             reason: &format!("integrity tainted: {desc}"),
-            source: "integrity",
+            // WO-316: name the declared source.
+            source: receipt::ReceiptSource::Integrity,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         });
     }

@@ -22,6 +22,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 
+// WO-316: writers and the audit reader share one closed set of source labels.
+mod source;
+pub use source::{ReceiptSource, RecordedSource};
+
 // WO-3@v1: key the Linux permission gate to stable inode identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -57,9 +61,10 @@ pub struct Receipt<'a> {
     pub path: &'a str,
     pub ancestry: &'a str,
     pub reason: &'a str,
-    /// How the decision was reached (operator/cache/timeout/static), or "" when
-    /// not applicable (e.g. a plain allow of an unprotected file).
-    pub source: &'a str,
+    /// How the decision was reached. Serialized as "" when not applicable (a
+    /// plain allow of an unprotected file).
+    // WO-316: accept only a declared source, so no unlisted label can be written.
+    pub source: ReceiptSource,
     // WO-240@v1: shadow mode allows every open but must still name the protected ones.
     // WO-314: other receipt flags can also appear outside watch.
     /// Set only by `bulwark watch`: the open was allowed, but the same policy
@@ -97,11 +102,20 @@ fn json_escape(s: &str) -> String {
 }
 
 // WO-3@v1: key the Linux permission gate to stable inode identity.
-fn now_unix_millis() -> u128 {
+// WO-316: preserve clock failures separately from a valid epoch timestamp.
+fn now_unix_millis() -> Option<u128> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
-        .unwrap_or(0)
+        .ok()
+}
+
+// WO-316: share the clock failure wire format across all Rust receipt records.
+fn timestamp_fields(ts_ms: Option<u128>) -> String {
+    match ts_ms {
+        Some(ms) => format!(r#""ts_ms":{ms}"#),
+        None => r#""ts_ms":null,"clock_error":true"#.to_owned(),
+    }
 }
 
 // WO-317: attach remote identity to the file sink without changing gate events or stderr.
@@ -161,6 +175,12 @@ impl Receipt<'_> {
 
     // WO-314: serialize accepted decisions and append only the event markers that apply.
     fn to_json_line_with_markers(&self, markers: ReceiptMarkers) -> String {
+        // WO-316: read the clock once for each decision receipt.
+        self.to_json_line_at(markers, now_unix_millis())
+    }
+
+    // WO-316: serialize the clock result explicitly so both outcomes can be tested.
+    fn to_json_line_at(&self, markers: ReceiptMarkers, ts_ms: Option<u128>) -> String {
         // WO-240@v1: append the shadow-mode flag only when set (additive field).
         let would = if self.would_deny {
             r#","would_deny":true"#
@@ -175,13 +195,15 @@ impl Receipt<'_> {
         };
         // WO-240@v1: `{would}` is empty unless the shadow-mode flag is set.
         // WO-314: preserve the wire shape when no markers apply.
+        // WO-316: include clock_error only alongside a null timestamp.
         let mut line = format!(
-            r#"{{"ts_ms":{ts},"pid":{pid},"dev":{dev},"ino":{ino},"decision":{decision},"source":"{src}","path":"{path}","ancestry":"{anc}","reason":"{reason}"{would}"#,
-            ts = now_unix_millis(),
+            r#"{{{timestamp},"pid":{pid},"dev":{dev},"ino":{ino},"decision":{decision},"source":"{src}","path":"{path}","ancestry":"{anc}","reason":"{reason}"{would}"#,
+            timestamp = timestamp_fields(ts_ms),
             pid = self.pid,
             dev = self.dev,
             ino = self.ino,
-            src = json_escape(self.source),
+            // WO-316: the declared labels need no JSON escaping.
+            src = self.source.as_str(),
             path = json_escape(self.path),
             anc = json_escape(self.ancestry),
             reason = json_escape(self.reason),
@@ -222,6 +244,12 @@ impl DispatchReceipt<'_> {
     // WO-29@v1: derive fresh auditable Hivebus credentials for each dispatch.
     /// Serialize to a single JSON line (no trailing newline). Fingerprints only.
     pub fn to_json_line(&self) -> String {
+        // WO-316: read the clock once for each dispatch record.
+        self.to_json_line_at(now_unix_millis())
+    }
+
+    // WO-316: take the clock result explicitly so both outcomes can be tested.
+    fn to_json_line_at(&self, ts_ms: Option<u128>) -> String {
         let fp = |o: Option<&str>| match o {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
@@ -230,9 +258,10 @@ impl DispatchReceipt<'_> {
             Some(u) => u.to_string(),
             None => "null".to_string(),
         };
+        // WO-316: use the same timestamp fields for dispatch records.
         format!(
-            r#"{{"ts_ms":{ts},"kind":"hivebus_dispatch","target":"{target}","worker_pub_fingerprint":{wfp},"architect_pub_fingerprint":{afp},"worker_uid":{uid}}}"#,
-            ts = now_unix_millis(),
+            r#"{{{timestamp},"kind":"hivebus_dispatch","target":"{target}","worker_pub_fingerprint":{wfp},"architect_pub_fingerprint":{afp},"worker_uid":{uid}}}"#,
+            timestamp = timestamp_fields(ts_ms),
             target = json_escape(self.target),
             wfp = fp(self.worker_pub_fingerprint),
             afp = fp(self.architect_pub_fingerprint),
@@ -934,6 +963,16 @@ pub fn set_engine_unverified(unverified: bool) {
 /// instant, `timed_out` when it is still draining (or was abandoned).
 // WO-155@v1: close the receipt file with per-sink delivery accounting.
 fn summary_json(file_counters: &SinkCounters, stderr_counters: &SinkCounters) -> String {
+    // WO-316: read the clock once for the accounting record.
+    summary_json_at(file_counters, stderr_counters, now_unix_millis())
+}
+
+// WO-316: take the clock result explicitly so both outcomes can be tested.
+fn summary_json_at(
+    file_counters: &SinkCounters,
+    stderr_counters: &SinkCounters,
+    ts_ms: Option<u128>,
+) -> String {
     let (fs, fw, fd) = (
         file_counters.submitted.load(Ordering::SeqCst),
         file_counters.written.load(Ordering::SeqCst),
@@ -954,9 +993,10 @@ fn summary_json(file_counters: &SinkCounters, stderr_counters: &SinkCounters) ->
     } else {
         ""
     };
+    // WO-316: use the same timestamp fields for final accounting records.
     format!(
-        r#"{{"ts_ms":{},"kind":"summary"{},"file":{{"state":"finished","submitted":{fs},"written":{fw},"dropped":{fd}}},"stderr":{{"state":"{}","submitted":{ss},"written":{sw},"dropped":{sd}}}}}"#,
-        now_unix_millis(),
+        r#"{{{},"kind":"summary"{},"file":{{"state":"finished","submitted":{fs},"written":{fw},"dropped":{fd}}},"stderr":{{"state":"{}","submitted":{ss},"written":{sw},"dropped":{sd}}}}}"#,
+        timestamp_fields(ts_ms),
         engine_unverified,
         stderr_state,
     )
@@ -1072,7 +1112,7 @@ mod tests {
             path: "/protected",
             ancestry: "agent(17)",
             reason: "kernel response failed",
-            source: "response-fail",
+            source: ReceiptSource::ResponseFail,
             would_deny: false,
         };
         // WO-317: use the same decision serializer and enrichment as the file writer.
@@ -1101,7 +1141,7 @@ mod tests {
             path: "/tmp/guard/secret.env",
             ancestry: "cat(42) <- bash(7)",
             reason: "protected inode",
-            source: "operator",
+            source: ReceiptSource::Operator,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         };
         let line = r.to_json_line();
@@ -1125,7 +1165,7 @@ mod tests {
             path: "/h/.ssh/id_ed25519",
             ancestry: "cat(1)",
             reason: "watch: protected inode; run would deny",
-            source: "watch",
+            source: ReceiptSource::Watch,
             would_deny,
         };
         let flagged = mk(true).to_json_line();
@@ -1143,10 +1183,11 @@ mod tests {
         );
     }
 
-    // WO-314: parse a permission receipt so marker presence is checked as JSON, including false.
-    fn receipt_json_with_markers(markers: ReceiptMarkers) -> serde_json::Value {
+    // WO-316: share a decision receipt fixture between marker and clock tests.
+    fn decision_receipt() -> Receipt<'static> {
         // WO-314: isolate the markers from watch and consent behavior in the fixture.
-        let receipt = Receipt {
+        // WO-316: return the fixture so tests can supply their own clock result.
+        Receipt {
             pid: 42,
             dev: 1,
             ino: 2,
@@ -1154,10 +1195,103 @@ mod tests {
             path: "/test",
             ancestry: "test(42)",
             reason: "denied",
-            source: "static",
+            source: ReceiptSource::Static,
             would_deny: false,
+        }
+    }
+
+    // WO-314: parse a permission receipt so marker presence is checked as JSON, including false.
+    fn receipt_json_with_markers(markers: ReceiptMarkers) -> serde_json::Value {
+        serde_json::from_str(&decision_receipt().to_json_line_with_markers(markers)).unwrap()
+    }
+
+    // WO-316: pin the JSON bytes of every declared source; receipts on disk use them.
+    #[test]
+    fn every_source_serializes_to_its_existing_json_value() {
+        let json_sources = |sources: &[ReceiptSource]| -> Vec<String> {
+            sources
+                .iter()
+                .map(|&source| {
+                    let receipt = Receipt {
+                        source,
+                        ..decision_receipt()
+                    };
+                    let json: serde_json::Value =
+                        serde_json::from_str(&receipt.to_json_line()).unwrap();
+                    json["source"].as_str().unwrap().to_string()
+                })
+                .collect()
         };
-        serde_json::from_str(&receipt.to_json_line_with_markers(markers)).unwrap()
+        assert_eq!(
+            json_sources(ReceiptSource::LINUX),
+            [
+                "",
+                "allowlist",
+                "cache",
+                "channel-error",
+                "fstat-fail",
+                "malformed-verdict",
+                "operator",
+                "response-fail",
+                "shutdown",
+                "static",
+                "timeout",
+                "watch",
+                "integrity",
+            ]
+        );
+        assert_eq!(json_sources(ReceiptSource::MACOS), ["integrity"]);
+    }
+
+    // WO-316: a failed clock read must be distinguishable from the Unix epoch.
+    #[test]
+    fn failed_clock_read_emits_null_and_clock_error() {
+        // WO-316: inject a failed clock read without changing the system clock.
+        let line = decision_receipt().to_json_line_at(ReceiptMarkers::default(), None);
+        // WO-316: check explicit null separately from a missing timestamp key.
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json.get("ts_ms"), Some(&serde_json::Value::Null));
+        assert_eq!(json["clock_error"], true);
+    }
+
+    // WO-316: a successful clock read omits clock_error, including at the epoch.
+    #[test]
+    fn successful_clock_read_emits_timestamp_without_clock_error() {
+        // WO-316: prove that a genuine zero timestamp remains a valid number.
+        let line = decision_receipt().to_json_line_at(ReceiptMarkers::default(), Some(0));
+        // WO-316: distinguish an absent clock_error key from false or null.
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["ts_ms"], 0);
+        assert!(json.get("clock_error").is_none());
+    }
+
+    // WO-316: dispatch and summary records report a clock failure the same way.
+    #[test]
+    fn metadata_records_report_the_clock_result() {
+        let dispatch = DispatchReceipt {
+            target: "user@host",
+            worker_pub_fingerprint: None,
+            architect_pub_fingerprint: None,
+            worker_uid: Some(60001),
+        };
+        let counters = SinkCounters::default();
+        for (kind, line_at) in [
+            (
+                "hivebus_dispatch",
+                &(|ts| dispatch.to_json_line_at(ts)) as &dyn Fn(Option<u128>) -> String,
+            ),
+            ("summary", &|ts| summary_json_at(&counters, &counters, ts)),
+        ] {
+            let failed: serde_json::Value = serde_json::from_str(&line_at(None)).unwrap();
+            assert_eq!(failed["kind"], kind);
+            assert_eq!(failed.get("ts_ms"), Some(&serde_json::Value::Null));
+            assert_eq!(failed["clock_error"], true);
+
+            let read: serde_json::Value = serde_json::from_str(&line_at(Some(7))).unwrap();
+            assert_eq!(read["kind"], kind);
+            assert_eq!(read["ts_ms"], 7);
+            assert!(read.get("clock_error").is_none());
+        }
     }
 
     // WO-314: mark depth-limited ancestry and omit the marker for a complete chain.
@@ -1259,7 +1393,7 @@ mod tests {
             path: "/x/\"weird\"\npath",
             ancestry: "",
             reason: "",
-            source: "",
+            source: ReceiptSource::Unprotected,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         };
         let line = r.to_json_line();
@@ -1300,7 +1434,7 @@ mod tests {
                     path: "/x",
                     ancestry: "",
                     reason: "",
-                    source: "",
+                    source: ReceiptSource::Unprotected,
                     would_deny: false, // WO-240@v1: only watch receipts carry the flag.
                 });
             }

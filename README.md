@@ -156,10 +156,12 @@ bulwark run --protect <PATH> [--protect <PATH>...] [--receipts <FILE>] -- <CMD>.
   the file's own directory). Otherwise nothing is run.
 - everything after `--` is the supervised command.
 
-Receipts are JSON lines:
+Receipts are JSON lines. The `source` field identifies how the gate reached
+the decision. Rust-written receipts use `"ts_ms":null` and `"clock_error":true`
+when the clock read fails. A successful read omits `clock_error`.
 
 ```json
-{"ts_ms":1717377600000,"pid":959596,"dev":43,"ino":192214,"decision":"deny","path":"/tmp/guard/secret.env","ancestry":"cat(959596) <- bash(959591)","reason":"protected inode opened by supervised tree"}
+{"ts_ms":1717377600000,"pid":959596,"dev":43,"ino":192214,"decision":"deny","source":"static","path":"/tmp/guard/secret.env","ancestry":"cat(959596) <- bash(959591)","reason":"protected inode opened by supervised tree"}
 ```
 
 ## Architecture
