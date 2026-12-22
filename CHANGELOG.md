@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.
 <!-- WO-209@v1: bound how long the remote tree outlives a stopped or lost dispatch. -->
 - `bulwark ssh` ends the supervised remote tree within 25 seconds of a local stop (SIGTERM, SIGINT, SIGHUP or SIGKILL) or a cut or silent link, in both PTY and streamed consent dispatches.
+<!-- WO-318: record the corrected manual install and engine-ownership text. -->
+- The documented manual Linux install now works as printed: it names the directory the archive extracts into and verifies the checksum first. The containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
 
 ### Changed
 <!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->

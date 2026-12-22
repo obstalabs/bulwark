@@ -116,8 +116,9 @@ Three facts make this hold, and they are worth stating plainly:
 
 **Operator remedies** (defence in depth, in order of leverage): keep the agent unprivileged
 (the default — do not pass `--allow-root` to an untrusted agent); install the `bulwark` binary
-root-owned (the Homebrew formula and `.pkg` do this); for the strongest guarantee use
-`--hardened`, where the floor is crash-safe and irrevocable; and, belt-and-suspenders, you can
+root-owned (the `.pkg` does this; after a Homebrew install, run
+`sudo "$(brew --prefix)/bin/bulwark" install-root` once and use the path it prints); for the
+strongest guarantee use `--hardened`, where the floor is crash-safe and irrevocable; and, belt-and-suspenders, you can
 `--protect` the binary's own path so even a write *attempt* is gated and recorded.
 
 The matrix above is **Linux-only**, reproduced on kernel 6.12. macOS differs structurally — the

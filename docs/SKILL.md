@@ -25,8 +25,11 @@ read — see "What this does NOT do" for the one rule that makes that safe.
 On Linux (the static musl build runs on any distribution):
 
 ```bash
-curl -fsSL https://github.com/obstalabs/bulwark/releases/latest/download/bulwark-<version>-<arch>-unknown-linux-musl.tar.gz | tar xz
-sudo install -m 0755 bulwark /usr/local/bin/bulwark
+V=<version>   # the release number without the "v", for example 0.12.0
+B=bulwark-$V-$(uname -m)-unknown-linux-musl   # x86_64 or aarch64
+curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.tar.gz
+curl -fsSLO https://github.com/obstalabs/bulwark/releases/download/v$V/$B.tar.gz.sha256
+sha256sum -c $B.tar.gz.sha256 && tar -xzf $B.tar.gz && sudo install -m 0755 $B/bulwark /usr/local/bin/bulwark
 ```
 
 The `-unknown-linux-gnu` archive is the alternative for hosts with glibc 2.31 or newer.
