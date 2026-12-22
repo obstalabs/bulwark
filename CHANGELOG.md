@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- <!-- WO-232@v2: isolate remote consent FIFOs from the resolved worker. --> Direct remote gates reject FIFOs with group or other permission bits. They require a distinct non-root worker unless `--allow-root` explicitly bypasses owner isolation.
 - <!-- WO-315: keep privileged SSH receipts in trusted engine state. --> Root `bulwark ssh` dispatches default to the engine state directory, so a preserved user home or XDG state directory no longer blocks dispatch.
 - <!-- WO-325: record the default receipts path for audited root launches. --> With `audit = true` and no `--receipts`, root `bulwark launch` writes `launch-<timestamp-ms>-<pid>.jsonl` under `/var/lib/bulwark/watch` on Linux and `/private/var/lib/bulwark/watch` on macOS, and prints the path at startup.
 - <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.

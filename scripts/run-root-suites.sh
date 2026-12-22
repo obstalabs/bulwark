@@ -2,6 +2,7 @@
 # WO-311: self-contained root-suite runner for the remote bulwark suites.
 #
 # WO-317: run remote_receipts alongside the deployment, hardened and lane suites.
+# WO-232@v2: also run the direct gate's remote lane ownership proof.
 # Runs the localhost SSH suites as root on a
 # disposable test VM — nullbot (arm64) or bulwark-vm-amd64 (x86_64). It provisions
 # everything the suites need so they are deterministic and never reach GitHub:
@@ -254,7 +255,7 @@ run_suites() {
     cargo build --tests --features fault-injection
     local suite
     # WO-317: capture the receipt-to-observation proof in the VM log.
-    for suite in remote_deploy remote_hardened remote_lane_safety remote_receipts; do
+    for suite in remote_deploy remote_hardened remote_lane_safety remote_lane_ownership remote_receipts; do
         log "=== $suite ==="
         # WO-317: show the receipt suite's successful guest and receipt output.
         local -a test_args=(--ignored --test-threads=1)

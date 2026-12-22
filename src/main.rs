@@ -379,6 +379,9 @@ enum Cmd {
         /// trusted agent. WO-144@v1: `--hardened` drops the same way after the
         /// Landlock floor is applied, and with no `SUDO_UID` or `--worker-uid` it
         /// refuses to run a root agent unless this flag is given.
+        // WO-232@v2: document the remote consent waiver where operators select it.
+        /// With `--consent remote`, this waives worker and lane owner isolation.
+        /// Remote FIFOs still require zero group and other permission bits.
         #[arg(long = "allow-root")]
         allow_root: bool,
 
@@ -3878,8 +3881,9 @@ fn consent_mode_for_agent_decision(decision: AgentDecision) -> ConsentMode {
 ///   *you*, not root, and cannot reach the platform's root-only evasion;
 /// - otherwise (genuine root with no sudo origin) we have no safe uid to pick, so
 ///   warn loudly and proceed at uid 0 rather than break a legitimately-root host.
+// WO-232@v2: remote consent reports an unresolved root worker at lane validation.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn root_default_worker() -> Result<Option<gate::WorkerCreds>> {
+fn root_default_worker(warn_if_root: bool) -> Result<Option<gate::WorkerCreds>> {
     // Platform-specific reason a root agent is unsafe (same fix: drop the uid).
     #[cfg(target_os = "linux")]
     let why_long = "a root agent with CAP_SYS_ADMIN can remount cgroupfs to leave the \
@@ -3907,11 +3911,14 @@ fn root_default_worker() -> Result<Option<gate::WorkerCreds>> {
 
     // Genuine root with no sudo origin: no safe uid to pick. THIS is the loud
     // case — the protection is not in effect, the operator needs to know.
-    eprintln!(
-        "[bulwark] WARNING: the supervised agent runs as root (uid 0) and {why_long}. \
+    // WO-232@v2: keep the fallback warning for modes that can start a root worker.
+    if warn_if_root {
+        eprintln!(
+            "[bulwark] WARNING: the supervised agent runs as root (uid 0) and {why_long}. \
          For an untrusted agent use --worker-uid <uid> (drop privilege) or --hardened. \
          Pass --allow-root to silence this and keep uid 0 deliberately."
-    );
+        );
+    }
     Ok(None)
 }
 
@@ -4403,7 +4410,13 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
     // --allow-root, drop a would-be-root agent to the invoking user where we can.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if worker.is_none() && !args.allow_root {
-        worker = root_default_worker()?;
+        // WO-232@v2: keep default UID resolution and let the remote gate diagnose root refusal.
+        let validates_lanes = cfg!(target_os = "linux")
+            && matches!(args.consent, ConsentMode::Remote)
+            && !args.deny_all
+            && !args.watch;
+        // WO-232@v2: only suppress the fallback warning on the path that checks the lanes.
+        worker = root_default_worker(!validates_lanes)?;
     }
     let _ = args.allow_root; // consumed only on unix; keep the field live elsewhere
 
@@ -5163,13 +5176,46 @@ fn validate_remote_lane_metadata(
     Ok(())
 }
 
+// WO-232@v2: require owner-only permissions and separate the worker from the lane owner.
+#[cfg(any(target_os = "linux", test))]
+fn validate_remote_lane_access(
+    mode: libc::mode_t,
+    owner_uid: libc::uid_t,
+    worker_uid: Option<libc::uid_t>,
+    allow_root: bool,
+) -> Result<()> {
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "has group or other permission bits (mode {:04o})",
+            mode & 0o7777
+        );
+    }
+    if !allow_root {
+        match worker_uid {
+            None | Some(0) => anyhow::bail!(
+                "requires a non-root worker; pass --worker-uid <uid> or explicitly opt out with --allow-root"
+            ),
+            Some(uid) if uid == owner_uid => {
+                anyhow::bail!("is owned by the resolved worker uid {uid}")
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 // WO-182@v1: open one lane beneath a pinned dirfd without following or creating it.
+// WO-232@v2: pass the final worker UID and opt-out to the descriptor check.
 #[cfg(target_os = "linux")]
 fn open_remote_lane_at(
     run_dir: &std::fs::File,
     name: &std::ffi::OsStr,
     expected_uid: libc::uid_t,
     label: &str,
+    // WO-232@v2: compare against the actual worker rather than the CLI flag alone.
+    worker_uid: Option<libc::uid_t>,
+    // WO-232@v2: apply the same explicit owner opt-out to each lane.
+    allow_root: bool,
 ) -> Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -5194,6 +5240,9 @@ fn open_remote_lane_at(
             .with_context(|| format!("cannot inspect {label} lane"));
     }
     validate_remote_lane_metadata(stat.st_mode, stat.st_uid, expected_uid, label)?;
+    // WO-232@v2: use the existing fstat snapshot of the FIFO the gate will keep open.
+    validate_remote_lane_access(stat.st_mode, stat.st_uid, worker_uid, allow_root)
+        .with_context(|| format!("{label} lane refused"))?;
 
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
@@ -5206,10 +5255,15 @@ fn open_remote_lane_at(
 }
 
 // WO-182@v1: pin one run directory and validate both control lanes beneath it.
+// WO-232@v2: enforce the same access policy on both lane descriptors.
 #[cfg(target_os = "linux")]
 fn open_remote_control_lanes(
     prompt_path: &Path,
     verdict_path: &Path,
+    // WO-232@v2: supply the final identity to both descriptor checks.
+    worker_uid: Option<libc::uid_t>,
+    // WO-232@v2: propagate the operator's explicit opt-out.
+    allow_root: bool,
 ) -> Result<(std::fs::File, std::fs::File)> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -5248,8 +5302,24 @@ fn open_remote_control_lanes(
         return Err(std::io::Error::last_os_error()).context("cannot inspect remote run directory");
     }
 
-    let verdict = open_remote_lane_at(&run_dir, verdict_name, stat.st_uid, "verdict")?;
-    let prompt = open_remote_lane_at(&run_dir, prompt_name, stat.st_uid, "prompt")?;
+    // WO-232@v2: validate the operator's reply lane before accepting its input.
+    let verdict = open_remote_lane_at(
+        &run_dir,
+        verdict_name,
+        stat.st_uid,
+        "verdict",
+        worker_uid,
+        allow_root,
+    )?;
+    // WO-232@v2: validate the prompt lane before exposing protected-read prompts.
+    let prompt = open_remote_lane_at(
+        &run_dir,
+        prompt_name,
+        stat.st_uid,
+        "prompt",
+        worker_uid,
+        allow_root,
+    )?;
     Ok((verdict, prompt))
 }
 
@@ -5475,7 +5545,21 @@ fn cmd_run_remote(
         // blocks until a writer connects — which would deadlock startup) and the
         // reader never sees EOF when a transient writer disconnects.
         // WO-182@v1: pin the run directory and validate both existing lane FIFOs.
-        let (verdict_file, prompt_file) = open_remote_control_lanes(&prompt_path, &verdict_path)?;
+        // WO-232@v2: include resolved sudo defaults and the inherited UID when there is no drop.
+        let worker_uid = worker
+            .as_ref()
+            .map(|w| w.creds.uid)
+            .or_else(|| Some(unsafe { libc::geteuid() }).filter(|uid| *uid != 0));
+        // WO-232@v2: refuse unsafe lanes before starting the relay or worker.
+        let (verdict_file, prompt_file) =
+            open_remote_control_lanes(&prompt_path, &verdict_path, worker_uid, args.allow_root)?;
+        // WO-232@v2: report the consent risk once per opted-out run, after both lanes pass.
+        if args.allow_root {
+            eprintln!(
+                "[bulwark] WARNING: --allow-root bypasses remote lane owner isolation. \
+                 A root agent can approve its own requests."
+            );
+        }
         let intake_cache = cache.clone();
         // WO-209@v1: the ssh dispatcher arms a liveness drain through this env var
         // (inside the sudo env prefix). Absent — direct runs, old dispatchers — the
@@ -7745,6 +7829,90 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             .unwrap_err()
             .to_string();
         assert!(wrong_owner.contains("verdict lane owner uid 1001 does not match 1000"));
+    }
+
+    // WO-232@v2: cover sudo and explicit owners, public lanes, unresolved root, and opt-out.
+    #[test]
+    fn remote_lane_access_checks_mode_and_worker_identity() {
+        // WO-232@v2: keep the two same-owner scenarios explicit even though their final UIDs agree.
+        let cases = [
+            (
+                "sudo default owner",
+                0o600,
+                Some(1000),
+                false,
+                Some("resolved worker uid 1000"),
+            ),
+            (
+                "explicit owner",
+                0o600,
+                Some(1000),
+                false,
+                Some("resolved worker uid 1000"),
+            ),
+            (
+                "world-accessible",
+                0o666,
+                Some(1001),
+                false,
+                Some("group or other"),
+            ),
+            (
+                "allow-root on public lane",
+                0o666,
+                None,
+                true,
+                Some("group or other"),
+            ),
+            ("allow-root on private lane", 0o600, None, true, None),
+            (
+                "unresolved worker",
+                0o600,
+                None,
+                false,
+                Some("requires a non-root worker"),
+            ),
+            (
+                "root UID",
+                0o600,
+                Some(0),
+                false,
+                Some("requires a non-root worker"),
+            ),
+            ("owner opt-out", 0o600, Some(1000), true, None),
+            (
+                "private lane and distinct worker",
+                0o600,
+                Some(1001),
+                false,
+                None,
+            ),
+        ];
+        // WO-232@v2: require the expected reason for every refusal in the matrix.
+        for (case, mode, worker_uid, allow_root, reason) in cases {
+            // WO-232@v2: feed the policy the full FIFO mode, as fstat does.
+            let result =
+                validate_remote_lane_access(libc::S_IFIFO | mode, 1000, worker_uid, allow_root);
+            if let Some(reason) = reason {
+                assert!(result.unwrap_err().to_string().contains(reason), "{case}");
+            } else {
+                assert!(result.is_ok(), "{case}: {result:?}");
+            }
+        }
+    }
+
+    // WO-232@v2: test all group and other bits individually, including execute.
+    #[test]
+    fn remote_lane_access_refuses_each_group_and_other_bit() {
+        // WO-232@v2: demonstrate the full mask is enforced even under the owner opt-out.
+        for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+            assert!(
+                validate_remote_lane_access(libc::S_IFIFO | 0o600 | bit, 1000, None, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("group or other")
+            );
+        }
     }
 
     // WO-182@v1: a missing verdict FIFO must fail without redirection creating it.
