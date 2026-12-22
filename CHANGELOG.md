@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- <!-- WO-325: record the default receipts path for audited root launches. --> On Linux, `bulwark launch` as root with `audit = true` and no `--receipts` writes a per-run file at `/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl` and prints the path at startup.
 - <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.

@@ -485,8 +485,11 @@ enum Cmd {
         #[arg(long = "policy", value_name = "FILE")]
         policy: Option<PathBuf>,
 
-        /// Append per-decision receipts to this file as JSON lines. If omitted
-        /// and the agent profile has `audit = true`, writes bulwark-audit.jsonl.
+        // WO-325: document where audited launches write when no file is supplied.
+        /// Append per-decision receipts to this file as JSON lines. With
+        /// `audit = true` and no file specified, Linux root launches write
+        /// `/var/lib/bulwark/watch/launch-<timestamp-ms>-<pid>.jsonl` and print
+        /// the path at startup. Other launches default to `bulwark-audit.jsonl`.
         #[arg(long = "receipts", value_name = "FILE")]
         receipts: Option<PathBuf>,
 
@@ -3582,6 +3585,22 @@ fn launch_policy_source(
     })
 }
 
+// WO-325: choose the audit default without touching the state directory for explicit paths or unaudited launches.
+fn launch_default_receipts(
+    audit: bool,
+    explicit: Option<&Path>,
+    linux_root: bool,
+    state_receipts: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if !audit || explicit.is_some() {
+        return Ok(None);
+    }
+    if linux_root {
+        return state_receipts().map(Some);
+    }
+    Ok(Some(PathBuf::from("bulwark-audit.jsonl")))
+}
+
 // WO-117@v1: enforce and digest one immutable snapshot of a launch policy.
 // WO-258@v1: cmd_launch gained an eighth flag for the engine waiver; keep the arg list intact.
 // WO-224@v1: pass the operator's session assignments through a named launch.
@@ -3619,11 +3638,17 @@ fn cmd_launch(
     let policy_source = launch_policy_source(agent, policy_path)?;
     let snapshot = snapshot_policy(&policy_source)?;
     let plan = resolve_launch_plan(agent, &snapshot.policy)?;
-    let default_receipts = if plan.audit && receipts.is_none() {
-        Some(PathBuf::from("bulwark-audit.jsonl"))
-    } else {
-        None
-    };
+    // WO-325: root Linux launches use the trusted watch directory independently of the working directory.
+    let default_receipts = launch_default_receipts(
+        plan.audit,
+        receipts,
+        cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0,
+        || default_state_receipts("launch"),
+    )?;
+    // WO-325: tell operators where to find this launch's automatically selected receipts.
+    if let Some(path) = &default_receipts {
+        eprintln!("[bulwark] launch receipts: {}", path.display());
+    }
     // WO-141@v1: an allow list in a deny-list launch profile is still dropped
     // (its meaning is bulwark/WO-136's decision); say so once, by name, so the
     // starter profile's allow entries are not silently a promise the run does
@@ -4610,8 +4635,8 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
 }
 
 // WO-240@v1: study evidence lives where the watched (non-root) uid cannot edit it.
-/// Root-owned directory for `bulwark watch` receipts when `--receipts` is not given.
-#[cfg(target_os = "linux")]
+// WO-325: audited root launches share the existing Linux watch receipts directory.
+/// Root-owned directory for default `watch` and audited root `launch` receipts on Linux.
 const WATCH_RECEIPTS_DIR: &str = "/var/lib/bulwark/watch";
 
 // WO-240@v1: refuse a receipts directory the watched agent could write: write
@@ -4620,7 +4645,7 @@ const WATCH_RECEIPTS_DIR: &str = "/var/lib/bulwark/watch";
 /// Require `dir` to be a real (non-symlink) root-owned directory that group and
 /// others cannot write.
 // WO-268: share the final-directory check with the existing watch validation.
-#[cfg(target_os = "linux")]
+// WO-325: build the shared directory validator on both launch platforms.
 fn check_watch_receipts_dir(dir: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(dir)
         .with_context(|| format!("cannot stat {}; nothing was run", dir.display()))?;
@@ -4747,10 +4772,10 @@ fn check_receipts_ancestors(
 }
 
 // WO-240@v1: the default receipts directory passes the same check as a supplied one.
-/// Default receipts path for `watch`: a fresh file in [`WATCH_RECEIPTS_DIR`],
+// WO-325: share directory creation and validation while giving each command its own file prefix.
+/// Default receipts path for `watch` or a root `launch`: a fresh file in [`WATCH_RECEIPTS_DIR`],
 /// which must be a root-owned directory writable by nobody else.
-#[cfg(target_os = "linux")]
-fn default_watch_receipts() -> Result<PathBuf> {
+fn default_state_receipts(prefix: &str) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let dir = Path::new(WATCH_RECEIPTS_DIR);
     std::fs::DirBuilder::new()
@@ -4763,7 +4788,8 @@ fn default_watch_receipts() -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    Ok(dir.join(format!("watch-{ms}-{}.jsonl", std::process::id())))
+    // WO-325: retain watch's timestamp and PID naming and distinguish launch sessions.
+    Ok(dir.join(format!("{prefix}-{ms}-{}.jsonl", std::process::id())))
 }
 
 // WO-240@v1: run the tree under the record-only gate, then print the report.
@@ -4793,7 +4819,8 @@ fn cmd_watch(
             check_watch_receipts_dir(parent)?;
             p.to_path_buf()
         }
-        None => default_watch_receipts()?,
+        // WO-325: retain the watch filename prefix through the shared default setup.
+        None => default_state_receipts("watch")?,
     };
     eprintln!(
         "[bulwark] watch: RECORDING ONLY — NOTHING ENFORCED. Needs the same privilege as \
@@ -5959,6 +5986,32 @@ pub(crate) fn test_scratch_dir(tag: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // WO-325: exercise receipt precedence, fallback, and privileged selection without root or state writes.
+    #[test]
+    fn launch_receipts_default_depends_on_audit_and_linux_root() {
+        // WO-325: detect any state directory access for cases that bypass the Linux root default.
+        let unexpected = || panic!("the state receipts directory must not be used");
+        assert_eq!(
+            launch_default_receipts(false, None, true, unexpected).unwrap(),
+            None
+        );
+        assert_eq!(
+            launch_default_receipts(true, Some(Path::new("explicit.jsonl")), true, unexpected)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            launch_default_receipts(true, None, false, unexpected).unwrap(),
+            Some(PathBuf::from("bulwark-audit.jsonl"))
+        );
+        // WO-325: stand in for the directory setup to verify the root branch returns its path.
+        let state_file = Path::new("/var/lib/bulwark/watch/launch-123-456.jsonl");
+        assert_eq!(
+            launch_default_receipts(true, None, true, || Ok(state_file.to_path_buf())).unwrap(),
+            Some(state_file.to_path_buf())
+        );
+    }
 
     // WO-269@v1: exercise launch's completed check in a non-root unit test.
     // WO-269: reuse the stored result for both clean and waived engines.
