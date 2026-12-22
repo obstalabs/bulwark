@@ -150,6 +150,14 @@ pub(crate) fn shutdown_requested() -> bool {
     SHUTDOWN.load(Ordering::SeqCst)
 }
 
+// WO-209@v1: the remote verdict-lane liveness watchdog requests the SAME graceful
+// drain as a trapped SIGTERM/SIGINT/SIGHUP — deny pending consents, SIGTERM grace,
+// cgroup kill. No separate kill path: only the event loop acts on the flag.
+/// Request the supervisor's fail-closed drain from outside the signal handler.
+pub(crate) fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
 /// WO-155@v1: true once the supervisor has begun tearing the run down, by any
 /// cause (a graceful signal, the foreground child exiting, or an error). While
 /// draining, the permission loop denies protected opens inline and the consent
@@ -194,20 +202,23 @@ pub(crate) static OUTSTANDING_DEFERRED: AtomicUsize = AtomicUsize::new(0);
 /// it waits for an uncooperative foreground child to observe its forwarded
 /// SIGTERM before it escalates to a cgroup reap. Enforcement continues
 /// throughout; the timer only escalates (to SIGKILL), it never releases.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+// WO-209: crate-visible so the remote stop bound is pinned to this drain timer.
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// WO-155@v1: after SIGTERM is forwarded to the child's process group, how long
 /// the supervisor keeps enforcing while a SIGTERM-cooperative child observes the
 /// signal and exits BEFORE the reap escalates to SIGKILL. The forward happens at
 /// `SHUTDOWN_GRACE`; the SIGKILL reap waits a further `SIGTERM_TO_KILL` — never
 /// in the same pass, so a cooperative child gets its SIGTERM grace.
-const SIGTERM_TO_KILL: Duration = Duration::from_secs(2);
+// WO-209: crate-visible so the remote stop bound is pinned to this drain timer.
+pub(crate) const SIGTERM_TO_KILL: Duration = Duration::from_secs(2);
 
 // WO-12@v1: stop permission decisions when gate shutdown begins.
 /// Async-signal-safe handler: only flips the atomic. The event loop does the
 /// actual deny-and-exit work, where it is safe to touch the fanotify fd.
 extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
-    SHUTDOWN.store(true, Ordering::SeqCst);
+    // WO-209: the signal handler and SSH watchdog request the identical drain.
+    request_shutdown();
 }
 
 /// Install handlers for the trappable termination signals so the event loop can

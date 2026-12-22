@@ -89,7 +89,14 @@ mod socket;
 use std::ffi::{CStr, CString, OsString};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::time::Duration;
+// WO-209@v1: the ssh launcher's stop flag, verdict-lane liveness clock and shared
+// verdict sink need atomics, shared ownership and a monotonic instant.
+// WO-209: the watchdog lifetime flag is used only by the Linux gate.
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -1822,8 +1829,12 @@ fn build_gate_script(
             // WO-224@v1: keep the remote run directory as the synthetic home.
             // WO-224: expand one shared name for both login environment variables.
             let WorkerIdentity { home, name } = anonymous_worker_identity(remote_dir.into());
+            // WO-209@v1: arm the remote verdict-lane liveness drain. It rides the
+            // existing `sudo env` identity prefix (sudo strips exported vars), adds
+            // no `run` flag, and only appears on worker dispatches — `bulwark ssh`
+            // always resolves a worker uid, direct `bulwark run` never sets it.
             format!(
-                "env HOME={} USER={name} LOGNAME={name} ",
+                "env HOME={} USER={name} LOGNAME={name} {VERDICT_KEEPALIVE_ENV}={REMOTE_VERDICT_KEEPALIVE_SECS} ",
                 home.display(),
                 name = name.to_string_lossy()
             )
@@ -1998,6 +2009,170 @@ fn invocation_with_worker_env(remote_invocation: &str, env_prefix: &str) -> Stri
     format!("{env_prefix}{remote_invocation}")
 }
 
+// WO-209@v1: client-side SSH keepalive. After a silent network drop the local
+// ssh sessions notice the dead peer within INTERVAL * COUNT_MAX seconds instead
+// of waiting for the OS TCP keepalive (Linux default ~2h11m). The REMOTE drain
+// bound is the verdict-lane liveness window below, not this option.
+const SSH_SERVER_ALIVE_INTERVAL_SECS: &str = "5";
+const SSH_SERVER_ALIVE_COUNT_MAX: &str = "3";
+
+// WO-209@v1: three missed heartbeats mirror the SSH count-max.
+// WO-209: the gate sends probes every 5 s and measures its 15 s window
+// from the newest confirmed probe's issue time, using its own clock.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+const REMOTE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const REMOTE_VERDICT_KEEPALIVE_SECS: u64 = 15;
+// WO-209@v1: the dispatcher arms the remote watchdog through this environment
+// variable inside the existing `sudo env` identity prefix — no new `run` flag,
+// so the emitted gate line stays compatible with older remote engines.
+const VERDICT_KEEPALIVE_ENV: &str = "BULWARK_VERDICT_KEEPALIVE";
+// WO-209@v1: a comment-shaped liveness line: every existing verdict parser
+// (remote::parse_verdict_reply) skips it, so old engines ignore it and the
+// consent message format is unchanged.
+const REMOTE_KEEPALIVE_LINE: &str = "# bulwark-keepalive";
+// WO-209@v1: watchdog poll granularity, part of REMOTE_STOP_BOUND's polling allowance.
+// WO-209: the watchdog now runs only on the supervised Linux gate.
+#[cfg(target_os = "linux")]
+const REMOTE_KEEPALIVE_WATCHDOG_POLL: Duration = Duration::from_millis(100);
+
+// WO-209: docs/remote.md's end-to-end stop bound, from a local stop or a lost link
+// to the last supervised remote process gone: the 15 s liveness window, the gate's
+// existing 2 s grace and 2 s SIGTERM-to-kill drain, under 1 s of watchdog and
+// event-loop polling, and 5 s headroom for a loaded host. A unit test pins this
+// sum against the gate's own drain constants so the documented number cannot drift.
+#[cfg(all(test, target_os = "linux"))]
+const REMOTE_STOP_BOUND: Duration = Duration::from_secs(25);
+
+// WO-209: a probe the full prompt queue refused waits here (its issue stamp in ms)
+// and goes out ahead of the next queued record; this value means none is waiting.
+#[cfg(any(test, target_os = "linux"))]
+const NO_PARKED_PROBE: u64 = u64::MAX;
+
+// WO-209: the one probe wire form, shared by the watchdog and the prompt sink.
+#[cfg(any(test, target_os = "linux"))]
+fn remote_probe_line(stamp: u64) -> String {
+    format!("{REMOTE_KEEPALIVE_LINE} {stamp}\n")
+}
+
+// WO-209: one watchdog decision, kept pure so its expiry arithmetic is unit-tested.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+enum LivenessStep {
+    // WO-209: the newest echoed probe was issued a full window ago: drain.
+    Expire,
+    // WO-209: issue a probe stamped on the gate's own clock; the next one is due at `next`.
+    Probe { stamp: u64, next: Duration },
+    // WO-209: neither expiry nor a probe is due yet.
+    Wait,
+}
+
+// WO-209: expiry counts from the issue time of the newest echoed probe
+// (`confirmed`), so a late echo can never push the deadline past the window, and
+// a confirmation sampled ahead of `elapsed` saturates instead of wrapping.
+#[cfg(any(test, target_os = "linux"))]
+fn liveness_step(
+    elapsed: Duration,
+    confirmed: Duration,
+    next_probe: Duration,
+    timeout: Duration,
+) -> LivenessStep {
+    if elapsed.saturating_sub(confirmed) >= timeout {
+        LivenessStep::Expire
+    } else if elapsed >= next_probe {
+        LivenessStep::Probe {
+            stamp: elapsed.as_millis() as u64,
+            next: elapsed + REMOTE_KEEPALIVE_INTERVAL,
+        }
+    } else {
+        LivenessStep::Wait
+    }
+}
+
+// WO-209@v1: set by the launcher's signal handler (async-signal-safe store only);
+// the session wait loop does the teardown. 0 means no stop signal arrived.
+static SSH_STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+// WO-209@v1: async-signal-safe: only record which signal arrived.
+extern "C" fn on_ssh_stop_signal(sig: libc::c_int) {
+    SSH_STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+// WO-209@v1: a SIGTERM/SIGINT/SIGHUP to the LOCAL `bulwark ssh` pid must close
+// the ssh transports instead of orphaning them (the verified WO-209 leak). Only
+// the ssh dispatcher installs these; local `bulwark run` is untouched.
+fn install_ssh_stop_handlers() {
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = on_ssh_stop_signal as extern "C" fn(libc::c_int) as usize;
+    action.sa_flags = 0;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+// WO-209@v1: one option set for every long-lived ssh session (primary, prompt,
+// verdict): host-key policy plus the keepalive that bounds silent-drop detection.
+fn ssh_session_options() -> Vec<String> {
+    vec![
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
+        "-o".into(),
+        format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
+    ]
+}
+
+// WO-209@v1: on Linux, ssh sessions must not outlive a SIGKILLed launcher: the
+// kernel signals them when the parent dies. macOS has no pdeathsig; there the
+// remote liveness watchdog is the bound (the orphaned sessions carry no
+// heartbeats, so the remote gate still drains).
+#[cfg(target_os = "linux")]
+fn ssh_pdeathsig(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    unsafe {
+        cmd.pre_exec(move || {
+            // WO-209: restore the default before arming the parent-death signal.
+            // The inherited launcher handler would swallow it before exec.
+            if libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            // WO-209: unblock SIGTERM even if the launcher inherited it blocked.
+            let mut unblocked: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut unblocked);
+            libc::sigaddset(&mut unblocked, libc::SIGTERM);
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &unblocked, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // WO-209@v1: close the fork/prctl race if the parent already died.
+            if libc::getppid() != parent as libc::pid_t {
+                // WO-209: refuse to exec an orphan even in the fork/prctl gap.
+                libc::_exit(128 + libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+// WO-209@v1: non-Linux launchers rely on the remote liveness drain instead.
+#[cfg(not(target_os = "linux"))]
+fn ssh_pdeathsig(_cmd: &mut std::process::Command) {}
+
+// WO-209@v1: every ssh session starts from the shared keepalive option set and
+// the parent-death bound; callers add -tt (before the host), host and command.
+fn ssh_session_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args(ssh_session_options());
+    ssh_pdeathsig(&mut cmd);
+    cmd
+}
+
 // WO-85@v1: stream an optional deployment payload into the remote bootstrap.
 fn spawn_remote_script(
     target: &str,
@@ -2005,13 +2180,12 @@ fn spawn_remote_script(
     payload_path: Option<&std::path::Path>,
     allocate_tty: bool,
 ) -> Result<std::process::Child> {
-    let mut cmd = std::process::Command::new("ssh");
+    // WO-209@v1: shared keepalive + parent-death options; -tt stays before the host.
+    let mut cmd = ssh_session_command();
     if allocate_tty {
         cmd.arg("-tt");
     }
-    cmd.args(["-o", "StrictHostKeyChecking=accept-new"])
-        .arg(target)
-        .arg(remote_script);
+    cmd.arg(target).arg(remote_script);
     if let Some(path) = payload_path {
         let payload = std::fs::File::open(path)
             .with_context(|| format!("open streamable gate payload {}", path.display()))?;
@@ -2218,16 +2392,24 @@ fn stop_remote_gate_and_controls(
 }
 
 // WO-182@v1: fail absent lanes immediately and let normal teardown report gate status.
+// WO-209@v1: `Ok(None)` reports a local stop signal — the transports were reaped
+// here and the remote tree drains through the gate's own shutdown, not a new kill.
 fn wait_remote_gate_and_controls(
     gate: &mut std::process::Child,
     prompt_reader: &mut std::process::Child,
     verdict_writer: &mut std::process::Child,
-) -> Result<std::process::ExitStatus> {
+) -> Result<Option<std::process::ExitStatus>> {
     let mut prompt_closed = false;
     let mut verdict_closed = false;
     let mut pending: Option<PendingRemoteControlExit> = None;
 
     loop {
+        // WO-209@v1: a trapped SIGTERM/SIGINT/SIGHUP closes all three ssh sessions
+        // promptly; the remote gate drains via SIGHUP (pty) or the liveness window.
+        if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+            stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
+            return Ok(None);
+        }
         let gate_status = match gate.try_wait() {
             Ok(status) => status,
             Err(error) => {
@@ -2289,7 +2471,7 @@ fn wait_remote_gate_and_controls(
                 std::time::Instant::now() >= exit.deadline,
             ) {
                 RemoteControlExitAction::ReturnGate => {
-                    return Ok(gate_status.expect("classified exited gate"));
+                    return Ok(Some(gate_status.expect("classified exited gate")));
                 }
                 RemoteControlExitAction::FailLane => {
                     let message = format!(
@@ -2302,7 +2484,7 @@ fn wait_remote_gate_and_controls(
                 RemoteControlExitAction::WaitForGate => {}
             }
         } else if let Some(status) = gate_status {
-            return Ok(status);
+            return Ok(Some(status));
         }
 
         let wait = pending
@@ -2485,6 +2667,15 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
 
     eprintln!("[bulwark] ssh {target}: enforcement on the REMOTE kernel; consent routed locally");
 
+    // WO-209@v1: from here on a stop signal must close the ssh transports, not
+    // orphan them. Installed only for the consent ssh dispatch (hardened returned
+    // above; local `bulwark run` installs its own handlers in its own process).
+    // WO-209: install only after setup, right before the supervised session: a
+    // stop during the one-shot setup sessions keeps its default action and ends
+    // the launcher at once, before any remote tree exists. A stop that lands
+    // from here on is seen by the wait loop's first check.
+    install_ssh_stop_handlers();
+
     // Primary channel: run the gate + agent. The agent's stdout/stderr flow here.
     // Its LOCAL stdin is redirected from /dev/null: with `-tt`, ssh would forward
     // the local terminal's input to the remote, which would steal the operator's
@@ -2507,8 +2698,8 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
     // before that runs — without the wait, `cat` would fail on a missing path,
     // the reader would die, and the gate would block forever opening the prompt
     // FIFO with no reader. The bounded wait avoids that startup race.
-    let mut prompt_reader = std::process::Command::new("ssh")
-        .args(["-o", "StrictHostKeyChecking=accept-new"])
+    // WO-209@v1: keepalive + parent-death bound on the prompt transport too.
+    let mut prompt_reader = ssh_session_command()
         .arg(target)
         .arg(build_remote_prompt_reader(
             &prompt_lane,
@@ -2527,8 +2718,8 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
     // until EOF (after the agent already finished). Opening the FIFO once for the
     // whole loop and `printf`-ing each line gives an unbuffered write per verdict.
     // WO-182@v1: dd opens without O_CREAT and writes each byte as it arrives.
-    let mut verdict_writer = std::process::Command::new("ssh")
-        .args(["-o", "StrictHostKeyChecking=accept-new"])
+    // WO-209@v1: keepalive + parent-death bound on the verdict transport too.
+    let mut verdict_writer = ssh_session_command()
         .arg(target)
         .arg(build_remote_verdict_writer(
             &verdict_lane,
@@ -2540,18 +2731,45 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         .with_context(|| format!("cannot open verdict lane on {target}"))?;
 
     let prompt_out = prompt_reader.stdout.take().expect("piped stdout");
-    let mut verdict_in = verdict_writer.stdin.take().expect("piped stdin");
+    // WO-209@v1: operator verdicts and liveness keepalives share one verdict sink.
+    let verdict_in = Arc::new(Mutex::new(
+        verdict_writer.stdin.take().expect("piped stdin"),
+    ));
     let auto = auto.map(str::to_string);
 
     // The LOCAL operator loop: for each prompt, decide a verdict and write it on
     // the verdict lane, echoing the scoped grant verbatim. Runs on its own thread
     // so the agent's stdio is unblocked on the primary channel.
-    let operator = std::thread::spawn(move || {
-        for line in BufReader::new(prompt_out).lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
-            };
+    // WO-209@v1: the operator owns one clone of the shared verdict sink.
+    let operator_verdict_in = Arc::clone(&verdict_in);
+    // WO-209: bound pending consent prompts while the operator is blocked on tty input.
+    let (prompts, operator_input) = std::sync::mpsc::sync_channel(256);
+    // WO-209: receive liveness probes even while a local interactive decision is pending.
+    std::thread::spawn(move || {
+        // WO-209: keep transport intake separate from operator interaction.
+        for line in BufReader::new(prompt_out)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            if line.starts_with(REMOTE_KEEPALIVE_LINE) {
+                // WO-209: echo the gate's issue timestamp; only the gate sets the deadline.
+                let mut sink = verdict_in.lock().expect("verdict sink lock");
+                if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 || writeln!(sink, "{line}").is_err()
+                {
+                    break;
+                }
+            } else {
+                // WO-209: a full operator queue leaves the gate's default deny in force.
+                let _ = prompts.try_send(line);
+            }
+        }
+    });
+    // WO-209: leave a blocked interactive operator behind when the CLI exits.
+    std::thread::spawn(move || {
+        for line in operator_input {
             let fields = match remote::parse_prompt(&line) {
                 Some(f) => f,
                 None => continue, // not a CONSENT line
@@ -2569,22 +2787,30 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
                 None => prompt_local_operator(),
             };
             let reply = remote::verdict_line(verdict, &grant);
-            if writeln!(verdict_in, "{reply}").is_err() {
+            // WO-209@v1: serialize with the keepalive thread on the shared sink.
+            let mut sink = operator_verdict_in.lock().expect("verdict sink lock");
+            if writeln!(sink, "{reply}").is_err() {
                 break;
             }
-            let _ = verdict_in.flush();
+            let _ = sink.flush();
         }
     });
 
     // WO-182@v1: a lane startup failure terminates the dispatch instead of hanging.
     let status = wait_remote_gate_and_controls(&mut gate, &mut prompt_reader, &mut verdict_writer)?;
 
-    // The gate exited (agent done): tear down the control channels.
-    let _ = prompt_reader.kill();
-    let _ = verdict_writer.kill();
-    let _ = operator.join();
-
-    Ok(status.code().unwrap_or(1))
+    match status {
+        // WO-209@v1: local stop signal — the wait loop already reaped all three
+        // ssh sessions. Do not join the operator thread: it may be blocked on a
+        // local tty read, and process exit ends it. The remote tree drains on its
+        // own named bound through the gate's existing shutdown.
+        None => Ok(128 + SSH_STOP_SIGNAL.load(Ordering::SeqCst)),
+        Some(status) => {
+            // WO-209: reap the SSH sessions even when the operator is blocked on stdin.
+            stop_remote_gate_and_controls(&mut gate, &mut prompt_reader, &mut verdict_writer);
+            Ok(status.code().unwrap_or(1))
+        }
+    }
 }
 
 /// WO-25: `bulwark ssh --hardened` — apply a crash-safe Landlock read floor on the
@@ -4664,6 +4890,177 @@ fn open_remote_control_lanes(
     Ok((verdict, prompt))
 }
 
+// WO-209@v1: constructed only by the Linux remote gate (and unit tests).
+// WO-209: retain the issue time of the newest echoed probe. An old reply queued
+// in SSH or the FIFO can confirm only the time when the gate sent that probe.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct RemoteHeartbeat {
+    // WO-209: use one time origin for issue timestamps and watchdog comparisons.
+    start: Instant,
+    // WO-209: accept echoes only up to the last issue time.
+    issued: AtomicU64,
+    // WO-209: replies advance this timestamp monotonically and never renew on replay.
+    confirmed: AtomicU64,
+}
+
+// WO-209: wrap the existing verdict parser without changing its consent semantics.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct VerdictActivityReader<R> {
+    // WO-209: pass all verdict and comment lines through to the verdict parser.
+    inner: R,
+    // WO-209: direct remote runs can use the verdict lane without liveness probes.
+    heartbeat: Option<Arc<RemoteHeartbeat>>,
+}
+
+impl<R: std::io::BufRead> std::io::BufRead for VerdictActivityReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    // WO-209: only complete echoed probes advance the deadline.
+    fn consume(&mut self, n: usize) {
+        self.inner.consume(n);
+    }
+
+    // WO-209: observe the same full lines that intake_verdicts will parse.
+    fn read_line(&mut self, line: &mut String) -> std::io::Result<usize> {
+        // WO-209: track only the bytes appended by this read.
+        let offset = line.len();
+        // WO-209: preserve the wrapped reader's return value and errors.
+        let count = self.inner.read_line(line)?;
+        // WO-209: heartbeat syntax has no effect on ordinary verdicts.
+        let stamp = line[offset..]
+            .strip_prefix(REMOTE_KEEPALIVE_LINE)
+            .and_then(|tail| tail.strip_prefix(' '))
+            .and_then(|token| token.strip_suffix('\n'))
+            .and_then(|token| token.parse::<u64>().ok());
+        if let Some((heartbeat, stamp)) = self
+            .heartbeat
+            .as_ref()
+            .zip(stamp)
+            .filter(|(heartbeat, stamp)| *stamp <= heartbeat.issued.load(Ordering::SeqCst))
+        {
+            heartbeat.confirmed.fetch_max(stamp, Ordering::SeqCst);
+        }
+        Ok(count)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for VerdictActivityReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+// WO-209: the prompt FIFO sink driven by the bounded queue's writer thread. A
+// probe parked by a full queue goes out at the next record boundary, ahead of that
+// record, so it can never split a consent line written in several partial writes.
+#[cfg(any(test, target_os = "linux"))]
+struct ProbeFirstSink<W> {
+    // WO-209: the verified prompt FIFO (a test sink in unit tests).
+    inner: W,
+    // WO-209: shared with SharedRemotePromptWriter, which parks refused probes here.
+    parked: Arc<AtomicU64>,
+    // WO-209: true when the next byte starts a record; every record ends in '\n'.
+    at_record_start: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl<W: std::io::Write> std::io::Write for ProbeFirstSink<W> {
+    // WO-209: write a parked probe only between records, then pass the record on.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.at_record_start {
+            let stamp = self.parked.swap(NO_PARKED_PROBE, Ordering::SeqCst);
+            if stamp != NO_PARKED_PROBE {
+                self.inner.write_all(remote_probe_line(stamp).as_bytes())?;
+            }
+        }
+        let written = self.inner.write(buf)?;
+        if written > 0 {
+            self.at_record_start = buf[written - 1] == b'\n';
+        }
+        Ok(written)
+    }
+
+    // WO-209: the FIFO flush is the wrapped sink's own.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+// WO-209: consent and watchdog probes share one bounded, asynchronous FIFO writer.
+// A consent flood that fills the queue parks the probe instead of losing it, so
+// the agent cannot starve its own liveness echo and drain a live dispatch.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone)]
+struct SharedRemotePromptWriter {
+    // WO-209: serialize enqueues; PromptQueueWriter::write only try_sends locally.
+    queue: Arc<Mutex<remote::PromptQueueWriter>>,
+    // WO-209: the queue's own drop counter, read under the queue lock.
+    stats: remote::PromptQueueStats,
+    // WO-209: the newest refused probe, written ahead of the next queued record.
+    parked: Arc<AtomicU64>,
+    // WO-209: refused probes, kept out of the consent-prompt loss report.
+    probe_drops: Arc<AtomicU64>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl SharedRemotePromptWriter {
+    // WO-209: start the bounded queue over a probe-aware sink for the prompt FIFO.
+    fn spawn<W: std::io::Write + Send + 'static>(sink: W) -> std::io::Result<Self> {
+        let parked = Arc::new(AtomicU64::new(NO_PARKED_PROBE));
+        let (queue, stats) = remote::PromptQueueWriter::spawn(ProbeFirstSink {
+            inner: sink,
+            parked: Arc::clone(&parked),
+            at_record_start: true,
+        })?;
+        Ok(Self {
+            queue: Arc::new(Mutex::new(queue)),
+            stats,
+            parked,
+            probe_drops: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    // WO-209: enqueue a probe, or park it when the queue refuses it. Under the
+    // queue lock only this enqueue can raise the drop counter: the writer thread
+    // counts write errors only, and a blocking O_RDWR FIFO write never fails.
+    fn submit_probe(&self, stamp: u64) {
+        use std::io::Write;
+        let mut queue = self.queue.lock().expect("remote prompt queue lock");
+        let before = self.stats.dropped();
+        let _ = queue.write_all(remote_probe_line(stamp).as_bytes());
+        if self.stats.dropped() != before {
+            self.probe_drops.fetch_add(1, Ordering::SeqCst);
+            self.parked.store(stamp, Ordering::SeqCst);
+        }
+    }
+
+    // WO-209: report consent prompt loss only, as before probes shared the queue.
+    fn consent_lines_dropped(&self) -> u64 {
+        self.stats
+            .dropped()
+            .saturating_sub(self.probe_drops.load(Ordering::SeqCst))
+    }
+}
+
+// WO-209: serialize enqueues without doing any SSH or FIFO I/O under the lock.
+#[cfg(any(test, target_os = "linux"))]
+impl std::io::Write for SharedRemotePromptWriter {
+    // WO-209: PromptQueueWriter::write only enqueues locally with try_send.
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(
+            &mut *self.queue.lock().expect("remote prompt queue lock"),
+            line,
+        )
+    }
+
+    // WO-209: the queue worker flushes the underlying FIFO.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Remote gate side (driven by `bulwark ssh`): a protected open is denied
 /// immediately and a prompt is appended to the prompt lane; a background thread
 /// reads operator allow-session replies from the verdict lane and updates the
@@ -4717,15 +5114,91 @@ fn cmd_run_remote(
         // WO-182@v1: pin the run directory and validate both existing lane FIFOs.
         let (verdict_file, prompt_file) = open_remote_control_lanes(&prompt_path, &verdict_path)?;
         let intake_cache = cache.clone();
-        std::thread::spawn(move || {
-            remote::intake_verdicts(BufReader::new(verdict_file), intake_cache);
-        });
-
-        // Prompt lane: append-only file the local side tails.
+        // WO-209@v1: the ssh dispatcher arms a liveness drain through this env var
+        // (inside the sudo env prefix). Absent — direct runs, old dispatchers — the
+        // gate behaves exactly as before. Present but malformed: refuse to run
+        // rather than silently drop the stop bound.
+        let keepalive_timeout = match std::env::var(VERDICT_KEEPALIVE_ENV) {
+            Ok(value) => {
+                let secs = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|secs| *secs > 0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid {VERDICT_KEEPALIVE_ENV}={value:?}: \
+                             expected a positive whole number of seconds"
+                        )
+                    })?;
+                Some(Duration::from_secs(secs))
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => anyhow::bail!("cannot read {VERDICT_KEEPALIVE_ENV}: {error}"),
+        };
+        // WO-209: the gate sends consent prompts and liveness probes through one FIFO.
         // WO-182@v1: the verified FIFO above is never created by the root gate.
         // WO-181@v1: keep a stalled prompt lane off the remote decision path.
-        let (prompt_writer, prompt_stats) = remote::PromptQueueWriter::spawn(prompt_file)
+        // WO-209: the same queue serializes consent prompts and watchdog probes; a
+        // flood that fills it parks the probe for the next record instead of losing it.
+        let prompt_writer = SharedRemotePromptWriter::spawn(prompt_file)
             .context("cannot start remote prompt writer")?;
+        // WO-209: keep a handle for the consent-loss report after the decider takes its own.
+        let prompt_loss = prompt_writer.clone();
+        // WO-209: start the clock before the first probe or worker launch.
+        let heartbeat = keepalive_timeout.map(|_| {
+            Arc::new(RemoteHeartbeat {
+                start: Instant::now(),
+                issued: AtomicU64::new(0),
+                confirmed: AtomicU64::new(0),
+            })
+        });
+        // WO-209: pass both replies and ordinary verdicts to the unchanged parser.
+        let reader = VerdictActivityReader {
+            inner: BufReader::new(verdict_file),
+            heartbeat: heartbeat.clone(),
+        };
+        std::thread::spawn(move || {
+            remote::intake_verdicts(reader, intake_cache);
+        });
+        // WO-209@v1: verdict-lane silence beyond the bound means the local
+        // dispatcher died or the connection went silent. Request the SAME
+        // fail-closed drain a trapped signal uses — deny pending consents,
+        // SIGTERM grace, cgroup kill — never a separate kill path.
+        // WO-209: stop scheduling probes as soon as the supervised run ends.
+        let keepalive_stop = Arc::new(AtomicBool::new(false));
+        if let Some((heartbeat, timeout)) = heartbeat.zip(keepalive_timeout) {
+            // WO-209: hand the watchdog a bounded prompt enqueue handle.
+            let probes = prompt_writer.clone();
+            // WO-209: take a stop flag reference for the watchdog thread.
+            let stop = Arc::clone(&keepalive_stop);
+            std::thread::spawn(move || {
+                // WO-209: send the first probe immediately, including for a quiet agent.
+                let mut next_probe = Duration::ZERO;
+                while !stop.load(Ordering::SeqCst) && !gate::shutdown_requested() {
+                    // WO-209: measure expiry from when the acknowledged probe was sent.
+                    let confirmed =
+                        Duration::from_millis(heartbeat.confirmed.load(Ordering::SeqCst));
+                    // WO-209: sample the shared clock after loading the concurrent stamp.
+                    let elapsed = heartbeat.start.elapsed();
+                    match liveness_step(elapsed, confirmed, next_probe, timeout) {
+                        LivenessStep::Expire => {
+                            // WO-209: request drain without writing to possibly blocked SSH stderr.
+                            gate::request_shutdown();
+                            break;
+                        }
+                        LivenessStep::Probe { stamp, next } => {
+                            // WO-209: publish the issue time before the probe can be echoed.
+                            heartbeat.issued.store(stamp, Ordering::SeqCst);
+                            // WO-209: a full queue parks the probe rather than dropping it.
+                            probes.submit_probe(stamp);
+                            next_probe = next;
+                        }
+                        LivenessStep::Wait => {}
+                    }
+                    std::thread::sleep(REMOTE_KEEPALIVE_WATCHDOG_POLL);
+                }
+            });
+        }
 
         let decider = remote::AsyncRemoteProvider::new(
             cache,
@@ -4750,7 +5223,10 @@ fn cmd_run_remote(
             args.command,
             worker,
         );
-        let dropped = prompt_stats.dropped();
+        // WO-209@v1: the run is over; the liveness watchdog must not outlive it.
+        keepalive_stop.store(true, Ordering::SeqCst);
+        // WO-209: count consent prompts only; a parked probe is not a lost prompt.
+        let dropped = prompt_loss.consent_lines_dropped();
         if dropped != 0 {
             eprintln!("[bulwark] remote gate: {dropped} prompt line(s) dropped");
         }
@@ -6939,5 +7415,321 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             classify_remote_control_exit(Some(1), false, true),
             RemoteControlExitAction::FailLane
         ));
+    }
+
+    // WO-209@v1: the keepalive line must stay opaque to the existing verdict
+    // parser so old engines skip it and the consent message format is unchanged.
+    #[test]
+    fn keepalive_line_is_not_a_verdict() {
+        assert!(remote::parse_verdict_reply(REMOTE_KEEPALIVE_LINE).is_none());
+    }
+
+    // WO-209@v1: the liveness env rides the existing sudo env identity prefix on
+    // worker dispatches only; the no-worker script stays byte-identical.
+    #[test]
+    fn gate_script_arms_verdict_keepalive_only_for_worker_dispatch() {
+        let with = build_gate_script(
+            "/tmp/d",
+            "/tmp/d/p",
+            "/tmp/d/v",
+            "sudo /usr/local/bin/bulwark",
+            None,
+            None,
+            "nullbot@host",
+            "--protect '/etc/shadow'",
+            None,
+            Some(1000),
+            "'agent'",
+            false,
+        );
+        assert!(
+            with.contains(&format!(
+                "LOGNAME=bulwark-worker {VERDICT_KEEPALIVE_ENV}={REMOTE_VERDICT_KEEPALIVE_SECS} "
+            )),
+            "worker dispatch must arm the verdict-lane liveness drain:\n{with}"
+        );
+        let without = build_gate_script(
+            "/tmp/d",
+            "/tmp/d/p",
+            "/tmp/d/v",
+            "sudo /usr/local/bin/bulwark",
+            None,
+            None,
+            "nullbot@host",
+            "--protect '/etc/shadow'",
+            None,
+            None,
+            "'agent'",
+            false,
+        );
+        assert!(
+            !without.contains(VERDICT_KEEPALIVE_ENV),
+            "no worker dispatch => no liveness env in the script:\n{without}"
+        );
+    }
+
+    // WO-209@v1: pin the client-side keepalive values every ssh session carries.
+    #[test]
+    fn ssh_session_options_pin_the_keepalive_bound() {
+        let opts = ssh_session_options();
+        assert!(opts.contains(&"ServerAliveInterval=5".to_string()));
+        assert!(opts.contains(&"ServerAliveCountMax=3".to_string()));
+        assert!(opts.contains(&"StrictHostKeyChecking=accept-new".to_string()));
+    }
+
+    // WO-209@v1: three missed heartbeats must fit inside the liveness window.
+    #[test]
+    fn keepalive_interval_fits_the_liveness_window() {
+        assert!(REMOTE_KEEPALIVE_INTERVAL.as_secs() > 0);
+        assert!(REMOTE_KEEPALIVE_INTERVAL.as_secs() * 3 <= REMOTE_VERDICT_KEEPALIVE_SECS);
+    }
+
+    // WO-209@v1: the activity reader stamps every consumed line, including the
+    // comment-shaped keepalive the intake parser skips.
+    // WO-209: check that the stamp comes from probe issue time, never receipt time.
+    #[test]
+    fn verdict_activity_reader_stamps_echoed_probe_issue_times() {
+        use std::io::BufRead;
+        // WO-209: emulate a gate that already issued a newer probe.
+        let heartbeat = Arc::new(RemoteHeartbeat {
+            start: Instant::now(),
+            issued: AtomicU64::new(9000),
+            confirmed: AtomicU64::new(0),
+        });
+        // WO-209: include a delayed echo, a replay, an unissued timestamp and ordinary traffic.
+        let mut reader = VerdictActivityReader {
+            inner: std::io::Cursor::new(
+                b"# bulwark-keepalive 5000\n# bulwark-keepalive 4000\n# bulwark-keepalive 9999\nnot a probe\n",
+            ),
+            heartbeat: Some(Arc::clone(&heartbeat)),
+        };
+        // WO-209: prove the wrapped reader still passes the full line downstream.
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read keepalive line");
+        assert_eq!(line, "# bulwark-keepalive 5000\n");
+        assert_eq!(
+            heartbeat.confirmed.load(Ordering::SeqCst),
+            5000,
+            "confirmed liveness must use the original issue time"
+        );
+        // WO-209: subsequent lane traffic cannot renew the deadline with stale or future stamps.
+        for _ in 0..3 {
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .expect("read next verdict lane line");
+            assert_eq!(heartbeat.confirmed.load(Ordering::SeqCst), 5000);
+        }
+    }
+
+    // WO-209: expiry counts from the newest confirmed probe's issue time, never
+    // wraps when the confirmation is sampled ahead of the clock, and probes follow
+    // the interval.
+    #[test]
+    fn liveness_step_expires_from_the_confirmed_issue_time() {
+        let window = Duration::from_secs(REMOTE_VERDICT_KEEPALIVE_SECS);
+        // WO-209: the first probe goes out at once, stamped zero.
+        assert_eq!(
+            liveness_step(Duration::ZERO, Duration::ZERO, Duration::ZERO, window),
+            LivenessStep::Probe {
+                stamp: 0,
+                next: REMOTE_KEEPALIVE_INTERVAL
+            }
+        );
+        // WO-209: a confirmation newer than the sampled clock saturates to zero age.
+        assert_eq!(
+            liveness_step(
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                window
+            ),
+            LivenessStep::Wait
+        );
+        // WO-209: a due probe carries the gate's own millisecond clock.
+        let elapsed = Duration::from_millis(7_250);
+        assert_eq!(
+            liveness_step(
+                elapsed,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                window
+            ),
+            LivenessStep::Probe {
+                stamp: 7_250,
+                next: elapsed + REMOTE_KEEPALIVE_INTERVAL
+            }
+        );
+        // WO-209: one millisecond inside the window nothing is due; at the window, drain.
+        assert_eq!(
+            liveness_step(
+                Duration::from_millis(19_999),
+                Duration::from_secs(5),
+                Duration::from_secs(25),
+                window
+            ),
+            LivenessStep::Wait
+        );
+        assert_eq!(
+            liveness_step(
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                Duration::from_secs(25),
+                window
+            ),
+            LivenessStep::Expire
+        );
+        // WO-209: expiry wins over a probe that is also due.
+        assert_eq!(
+            liveness_step(
+                Duration::from_secs(20),
+                Duration::from_secs(5),
+                Duration::ZERO,
+                window
+            ),
+            LivenessStep::Expire
+        );
+    }
+
+    // WO-209: a parked probe goes out between records, never inside one, even when
+    // the FIFO accepts a record in several partial writes.
+    #[test]
+    fn probe_first_sink_writes_parked_probes_only_between_records() {
+        use std::io::Write;
+        // WO-209: a sink that accepts at most four bytes per write call.
+        struct Trickle(Vec<u8>);
+        impl Write for Trickle {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(4);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let parked = Arc::new(AtomicU64::new(NO_PARKED_PROBE));
+        let mut sink = ProbeFirstSink {
+            inner: Trickle(Vec::new()),
+            parked: Arc::clone(&parked),
+            at_record_start: true,
+        };
+        let record = b"CONSENT\thost=h\tgrant=1:2:3:4:5\tpath=/p\tancestry=a\n";
+        // WO-209: park a probe after the record's first partial write.
+        let first = sink.write(record).expect("first partial write");
+        assert!(first < record.len(), "the record must span several writes");
+        parked.store(7_000, Ordering::SeqCst);
+        sink.write_all(&record[first..])
+            .expect("rest of the record");
+        sink.write_all(record).expect("next record");
+        let mut expected = record.to_vec();
+        expected.extend_from_slice(remote_probe_line(7_000).as_bytes());
+        expected.extend_from_slice(record);
+        assert_eq!(sink.inner.0, expected);
+        assert_eq!(parked.load(Ordering::SeqCst), NO_PARKED_PROBE);
+    }
+
+    // WO-209: a consent flood that fills the bounded prompt queue cannot drop a
+    // liveness probe, and a refused probe is not reported as a lost consent prompt.
+    #[test]
+    fn full_prompt_queue_parks_the_probe_ahead_of_the_next_record() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        // WO-209: name the waits so a regression fails instead of hanging.
+        const EVENT_BOUND: Duration = Duration::from_secs(10);
+        // WO-209: hold the queue's writer thread inside the first record until released.
+        struct GatedSink {
+            out: Arc<Mutex<Vec<u8>>>,
+            entered: Option<mpsc::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Write for GatedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                    let _ = self.release.recv_timeout(EVENT_BOUND);
+                }
+                self.out.lock().expect("sink lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut writer = SharedRemotePromptWriter::spawn(GatedSink {
+            out: Arc::clone(&out),
+            entered: Some(entered_tx),
+            release: release_rx,
+        })
+        .expect("spawn the prompt queue");
+        let record = |n: usize| format!("CONSENT\tgrant={n}\n");
+        writer
+            .write_all(record(0).as_bytes())
+            .expect("enqueue the held record");
+        entered_rx
+            .recv_timeout(EVENT_BOUND)
+            .expect("the writer thread holds the first record");
+        // WO-209: flood consent records until the queue refuses one.
+        let mut attempted = 1;
+        while writer.stats.dropped() == 0 {
+            writer
+                .write_all(record(attempted).as_bytes())
+                .expect("enqueue a consent record");
+            attempted += 1;
+            assert!(attempted < 100_000, "the prompt queue never filled");
+        }
+        writer.submit_probe(42_000);
+        assert_eq!(
+            writer.stats.dropped(),
+            2,
+            "one consent record and the probe"
+        );
+        assert_eq!(
+            writer.consent_lines_dropped(),
+            1,
+            "a parked probe is not a lost consent prompt"
+        );
+        release_tx.send(()).expect("release the writer thread");
+        // WO-209: the probe precedes the first record after the held one.
+        let mut expected = record(0);
+        expected.push_str(&remote_probe_line(42_000));
+        for n in 1..attempted - 1 {
+            expected.push_str(&record(n));
+        }
+        let deadline = Instant::now() + EVENT_BOUND;
+        while out.lock().expect("sink lock").len() < expected.len() {
+            assert!(
+                Instant::now() < deadline,
+                "the queue did not drain after release"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            String::from_utf8(out.lock().expect("sink lock").clone()).expect("utf-8 output"),
+            expected
+        );
+    }
+
+    // WO-209: the documented stop bound is the liveness window plus the gate's own
+    // drain timers, a polling allowance and headroom; docs/remote.md states 25 s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_stop_bound_covers_window_drain_and_polling() {
+        let window = Duration::from_secs(REMOTE_VERDICT_KEEPALIVE_SECS);
+        let drain = gate::SHUTDOWN_GRACE + gate::SIGTERM_TO_KILL;
+        // WO-209: the 100 ms watchdog poll and the event loop's 200 ms polls before
+        // the grace clock starts and at each escalation stay under one second.
+        let polling = Duration::from_secs(1);
+        // WO-209: headroom for a loaded host on top of the deterministic parts.
+        let headroom = Duration::from_secs(5);
+        assert_eq!(REMOTE_STOP_BOUND, window + drain + polling + headroom);
+        assert_eq!(
+            REMOTE_STOP_BOUND.as_secs(),
+            25,
+            "docs/remote.md and tests/remote_lane_safety.rs state 25 s"
+        );
     }
 }

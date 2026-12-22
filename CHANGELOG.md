@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 <!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
 - The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
+<!-- WO-209@v1: bound how long the remote tree outlives a stopped or lost dispatch. -->
+- `bulwark ssh` ends the supervised remote tree within 25 seconds of a local stop (SIGTERM, SIGINT, SIGHUP or SIGKILL) or a cut or silent link, in both PTY and streamed consent dispatches.
 
 ### Changed
 <!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->
