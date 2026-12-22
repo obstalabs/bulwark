@@ -66,6 +66,31 @@ fn sock_node(sock: &std::path::Path) -> PathBuf {
 /// operator that answers `verdict`. Returns (agent_read_contents, receipts).
 // WO-8@v1: run the gate and an off-band operator together, as consent runs in practice.
 fn scenario(tag: &str, verdict: &str) -> (String, String) {
+    // WO-313: move the CLI verdict into the shared harness's operator thread.
+    let verdict_owned = verdict.to_string();
+    // WO-313: keep exercising the production operator CLI for valid verdicts.
+    scenario_with_operator(tag, "20", move |sock, node| {
+        for _ in 0..200 {
+            if node.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(300));
+        let _ = Command::new(bin())
+            .args(["consent", "--socket"])
+            .arg(&sock)
+            .args(["--verdict", &verdict_owned])
+            .output();
+    })
+}
+
+// WO-313: share the live gate setup with peers that send invalid or absent replies.
+fn scenario_with_operator(
+    tag: &str,
+    timeout: &str,
+    operator: impl FnOnce(PathBuf, PathBuf) + Send + 'static,
+) -> (String, String) {
     let dir = scratch(tag);
     let secret = dir.join("secret.env");
     let agent_read = dir.join("agent_read.txt");
@@ -88,7 +113,8 @@ fn scenario(tag: &str, verdict: &str) -> (String, String) {
         "--consent-socket",
     ])
     .arg(&sock)
-    .args(["--consent-timeout", "20", "--protect"])
+    // WO-313: give the silent-peer scenario a short, real consent deadline.
+    .args(["--consent-timeout", timeout, "--protect"])
     .arg(&secret)
     .arg("--receipts")
     .arg(&receipts)
@@ -99,24 +125,10 @@ fn scenario(tag: &str, verdict: &str) -> (String, String) {
     .args(["bash", "-c", &inner]);
     let mut gate_child = gate.spawn().expect("spawn gate");
 
-    // Operator: wait for the socket, then answer.
-    let sock_op = sock.clone();
+    // WO-313: let each operator choose how to use the requested path and bound node.
     let node = sock_node(&sock);
-    let verdict_owned = verdict.to_string();
-    let op = thread::spawn(move || {
-        for _ in 0..200 {
-            if node.exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        thread::sleep(Duration::from_millis(300));
-        let _ = Command::new(bin())
-            .args(["consent", "--socket"])
-            .arg(&sock_op)
-            .args(["--verdict", &verdict_owned])
-            .output();
-    });
+    // WO-313: run the operator outside the supervised command's process tree.
+    let op = thread::spawn(move || operator(sock, node));
 
     let _ = gate_child.wait();
     op.join().unwrap();
@@ -127,6 +139,94 @@ fn scenario(tag: &str, verdict: &str) -> (String, String) {
         .expect("agent_read.txt missing: the supervised command never ran");
     let recs = fs::read_to_string(&receipts).expect("r.jsonl missing: the gate wrote no receipts");
     (read, recs)
+}
+
+// WO-313: bypass CLI verdict validation and check a denial and its source on one receipt.
+fn assert_raw_reply_denied(tag: &str, reply: Option<&'static [u8]>, source: &str) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    // WO-313: use a bounded window while allowing startup and prompt delivery.
+    let (read, recs) = scenario_with_operator(tag, "3", move |_, node| {
+        // WO-313: retry startup races until the socket is listening.
+        let connect_deadline = Instant::now() + Duration::from_secs(10);
+        // WO-313: keep the off-band peer alive throughout the request.
+        let stream = loop {
+            match UnixStream::connect(&node) {
+                Ok(stream) => break stream,
+                Err(e)
+                    if Instant::now() < connect_deadline
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("connect raw consent peer: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // WO-313: read the prompt to prove the peer was accepted before acting.
+        let mut peer = BufReader::new(stream);
+        // WO-313: require a complete request before simulating a reply or closure.
+        let mut prompt = String::new();
+        peer.read_line(&mut prompt).expect("read consent prompt");
+        assert!(
+            prompt.starts_with("REQUEST\t") && prompt.ends_with('\n'),
+            "unexpected prompt: {prompt:?}"
+        );
+        match reply {
+            Some(bytes) => peer.get_mut().write_all(bytes).expect("write raw reply"),
+            // WO-313: hold the silent connection open until the gate closes it.
+            None => assert_eq!(peer.read(&mut [0]).expect("wait for gate EOF"), 0),
+        }
+    });
+    assert!(
+        !read.contains("SECRETVALUE"),
+        "the read must be denied: {read:?}"
+    );
+    // WO-313: match the expected source exactly on the same line as the denial.
+    let expected_source = format!(r#""source":"{source}""#);
+    assert!(
+        recs.lines()
+            .any(|line| line.contains(r#""decision":"deny""#) && line.contains(&expected_source)),
+        "expected a deny receipt with source {source}; got: {recs}"
+    );
+}
+
+// WO-313: an unparseable reply is a malformed verdict and denies the read.
+#[test]
+#[ignore = "requires Linux + root for fanotify"]
+fn unparseable_reply_denies_with_malformed_verdict_source() {
+    assert_raw_reply_denied("bad", Some(b"alow\n"), "malformed-verdict");
+}
+
+// WO-313: an unterminated reply at the 64-byte cap fails before the deadline.
+#[test]
+#[ignore = "requires Linux + root for fanotify"]
+fn overlong_reply_denies_with_malformed_verdict_source() {
+    assert_raw_reply_denied("long", Some(&[b'x'; 64]), "malformed-verdict");
+}
+
+// WO-313: an accepted peer that closes without replying produces a channel error.
+#[test]
+#[ignore = "requires Linux + root for fanotify"]
+fn closed_peer_denies_with_channel_error_source() {
+    assert_raw_reply_denied("eof", Some(b""), "channel-error");
+}
+
+// WO-313: an accepted peer that stays silent through expiry produces a timeout.
+#[test]
+#[ignore = "requires Linux + root for fanotify"]
+fn silent_peer_denies_with_timeout_source() {
+    assert_raw_reply_denied("silent", None, "timeout");
 }
 
 // WO-8@v1: an operator deny over the socket blocks the read and is receipted as operator.
