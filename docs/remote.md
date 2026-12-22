@@ -41,6 +41,14 @@ own stdio:
 
 The operator never types into a shared terminal stream with the agent.
 
+<!-- WO-209@v1: the verdict lane also carries a liveness heartbeat. -->
+<!-- WO-209: the gate issues the probe; the dispatcher only echoes it. -->
+The lanes carry one more thing: a comment-shaped liveness probe
+(`# bulwark-keepalive <stamp>`). The gate writes one on the prompt lane every 5 s
+and the dispatcher echoes it back on the verdict lane. Both parsers skip comment
+lines, so no consent message changes — but the gate drains the tree when the
+echoes stop. See [Stop propagation](#stop-propagation-the-remote-tree-dies-with-the-dispatch).
+
 <!-- WO-110: enforce the identity boundary rather than merely recommending it. -->
 <!-- WO-114: the boundary applies to --auto as well; the lane accepts any allow line. -->
 The prompt and verdict lanes are FIFOs created with mode `600`, owned by the
@@ -257,6 +265,82 @@ is a separate concern from how the agent itself got there.
 session without leaving an executable on disk, gated from its first instruction — is
 planned for **Bulwark Pro** (the "Ephemeral Agent Runtime"). No public timeline is
 committed yet.
+
+## Stop propagation: the remote tree dies with the dispatch
+
+<!-- WO-209@v1: name the bound and the three separate stop cases. -->
+<!-- WO-209: measure from the stop event with remote-issued, echoed probes. -->
+Consent dispatches stop the same way in PTY mode (`--deploy never`, `scp` or
+`dist`) and in streamed mode (`--deploy shm` or `memfd`):
+
+- **Local SIGTERM, SIGINT or SIGHUP.** The launcher reaps its three SSH sessions
+  and exits with `128 + signal`. It traps these only once the supervised session
+  starts; a stop during the one-shot setup sessions before that ends the launcher
+  at once, before any remote tree exists.
+- **Local SIGKILL.** On Linux the kernel ends the launcher's SSH children through
+  `PR_SET_PDEATHSIG`. The gate's liveness watchdog also covers a launcher without
+  a parent-death signal.
+- **Connection loss.** Every long-lived SSH session uses `ServerAliveInterval=5`
+  and `ServerAliveCountMax=3`, so the launcher gives up on a silent link after
+  about 20 seconds. The gate never waits for a message: a link that drops all
+  traffic, the stop included, ends in the same drain.
+
+**`REMOTE_STOP_BOUND` is 25 seconds from the local stop or the lost link to the
+last supervised remote process gone.** The gate writes a probe on the prompt lane
+every 5 seconds and the launcher echoes it on the verdict lane, independently of
+any consent prompt the operator is answering. The gate expires liveness 15
+seconds after it **issued** the newest echoed probe, on its own monotonic clock:
+a delayed echo confirms only its original issue time, and ordinary verdict
+traffic never moves the deadline. A consent flood that fills the bounded prompt
+queue cannot starve the probe; a refused probe is parked and written ahead of the
+next queued prompt.
+
+<!-- WO-209: tie the timing budget to the original fail-closed enforcement path. -->
+Expiry requests the same drain as a gate signal: the gate denies pending
+consents, waits its 2-second grace before SIGTERM, then 2 seconds more before
+the cgroup kill, and keeps enforcing until the tree is confirmed empty. The bound
+is that 15-second window plus the 4-second drain, under 1 second of watchdog and
+event-loop polling, and 5 seconds of headroom for a loaded host. The watchdog
+starts at lane initialization; the launcher arms it with
+`BULWARK_VERDICT_KEEPALIVE` in the existing `sudo env` prefix. An older gate
+ignores that setting and gives no bound.
+
+<!-- WO-209: state what the bound does not reach. -->
+What the bound does not reach: on a silent link the remote sshd's own session
+processes and the two lane readers stay until that sshd notices the dead
+connection (its `ClientAliveInterval` or TCP keepalive, which Bulwark does not
+set). They hold neither the agent nor the gate. A prompt lane that stalls for
+longer than the window — a stopped local reader, say — is indistinguishable from
+a lost operator and is drained the same way.
+
+<!-- WO-209: the root proof is self-contained; the runner provisions nothing. -->
+The proofs are the ignored WO-209 tests in `tests/remote_lane_safety.rs`, one
+fresh dispatch of the test-built binary per case. Each test brings up its own
+loopback OpenSSH server: as root it generates a host key and a client key, writes
+a temporary `sshd_config` for a free loopback port, and logs in as a throwaway
+account that exists only inside that sshd's private mount namespace (bind-mounted
+copies of `passwd`, `group` and a `sudoers` granting it passwordless sudo), so no
+host account or sudo policy changes. TCP relays between client and server cut the
+link or silence it. The remote agent forks children, a grandchild that ignores
+SIGHUP and a double-forked session leader, and one deadline from the fault covers
+all of them, the gate's login session and the run directory. Every exit path
+removes sshd, its processes and its files. The host needs root through `sudo`
+(the caller's `SUDO_UID` is the worker), `openssh-server`, the OpenSSH client,
+`sudo`, Python 3, a writable cgroup v2 mount, fanotify and an executable
+`/dev/shm`. Run as root, with the toolchain on `PATH`:
+
+```sh
+cargo test --test remote_lane_safety -- --ignored --test-threads=1
+```
+
+For the RED, run the same test file against `f2d6d6b`. The tests drive the CLI
+only with flags that revision already has, and check the new evidence (the
+echoed probe, the armed window, the launcher's exit status, the keepalive
+options) only after the drain deadline. The first failure there is
+`remote tree outlived 25s from the fault`, with the surviving processes listed.
+
+`--hardened` has no supervisor and is out of scope here; its Landlock floor survives
+gate death regardless (above).
 
 ## Honest limits (prototype-grade)
 
