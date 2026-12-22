@@ -44,6 +44,9 @@ const TARGET: &str = "nullbot@localhost";
 #[test]
 #[ignore = "needs ssh localhost + sudo + Landlock (5.13+); VM only"]
 fn ssh_hardened_allows_grant_denies_outside() {
+    // WO-153@v1: stream the binary under test, not an installed remote copy.
+    // WO-311: superseded: the fixture installs the binary under test, so nothing is
+    // streamed and no stale copy is reached.
     // WO-311: production lane — run the binary under test from the fixture's
     // root-owned install, not a user-writable scp copy that the root-launch
     // ownership guard would refuse.

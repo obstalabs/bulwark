@@ -274,6 +274,7 @@ pub struct RootEngine {
 // WO-311: install the root-owned engine copy and remove only that copy on drop.
 #[allow(dead_code)]
 impl RootEngine {
+    // WO-311: install the binary under test where production engines live.
     pub fn install() -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         assert_eq!(
@@ -335,6 +336,7 @@ impl RootEngine {
 // mid-test, leave the replacement alone and say so.
 #[allow(dead_code)]
 impl Drop for RootEngine {
+    // WO-311: remove only the file this fixture created.
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
         match fs::metadata(&self.path) {

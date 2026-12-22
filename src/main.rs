@@ -611,7 +611,8 @@ enum Cmd {
         // dist, or an uninstalled binary under --deploy never) runs only with this;
         // production remotes run `sudo bulwark install-root` on the host and
         // --deploy never, so the default stays refuse.
-        // WO-272@v1: SSH originally omitted --receipts. WO-317 adds the remote sink.
+        // WO-272@v1: the remote invocation omits --receipts.
+        // WO-317: no longer true: consent runs over SSH now write remote receipts.
         // WO-272: describe where users see the waiver warning.
         // WO-315: local dispatch receipts are independent of the engine waiver.
         /// Allow the REMOTE engine to run from a user-writable path. When the
@@ -4684,7 +4685,7 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
             path: "",
             ancestry: "",
             reason: &format!("integrity tainted: {desc}"),
-            // WO-316: name the declared source.
+            // WO-316@v2: name the declared source.
             source: receipt::ReceiptSource::Integrity,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         });
@@ -5345,7 +5346,9 @@ struct VerdictActivityReader<R> {
     heartbeat: Option<Arc<RemoteHeartbeat>>,
 }
 
+// WO-209: watch the verdict lane's reads for echoed liveness probes.
 impl<R: std::io::BufRead> std::io::BufRead for VerdictActivityReader<R> {
+    // WO-209: buffered bytes come straight from the wrapped reader.
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         self.inner.fill_buf()
     }
@@ -5379,7 +5382,9 @@ impl<R: std::io::BufRead> std::io::BufRead for VerdictActivityReader<R> {
     }
 }
 
+// WO-209: keep the wrapper usable as a plain reader.
 impl<R: std::io::Read> std::io::Read for VerdictActivityReader<R> {
+    // WO-209: unbuffered reads pass through unchanged.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.inner.read(buf)
     }
@@ -5398,6 +5403,7 @@ struct ProbeFirstSink<W> {
     at_record_start: bool,
 }
 
+// WO-209: put a parked probe ahead of the next record.
 #[cfg(any(test, target_os = "linux"))]
 impl<W: std::io::Write> std::io::Write for ProbeFirstSink<W> {
     // WO-209: write a parked probe only between records, then pass the record on.
@@ -5437,6 +5443,7 @@ struct SharedRemotePromptWriter {
     probe_drops: Arc<AtomicU64>,
 }
 
+// WO-209: offer consent lines and probes to the one bounded queue.
 #[cfg(any(test, target_os = "linux"))]
 impl SharedRemotePromptWriter {
     // WO-209: start the bounded queue over a probe-aware sink for the prompt FIFO.
@@ -8314,12 +8321,15 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
         use std::io::Write;
         // WO-209: a sink that accepts at most four bytes per write call.
         struct Trickle(Vec<u8>);
+        // WO-209: accept the record in pieces.
         impl Write for Trickle {
+            // WO-209: take at most four bytes.
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 let n = buf.len().min(4);
                 self.0.extend_from_slice(&buf[..n]);
                 Ok(n)
             }
+            // WO-209: nothing is buffered here.
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
@@ -8359,7 +8369,9 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             entered: Option<mpsc::Sender<()>>,
             release: mpsc::Receiver<()>,
         }
+        // WO-209: block the writer thread on demand.
         impl Write for GatedSink {
+            // WO-209: report entry, then wait for the release.
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 if let Some(entered) = self.entered.take() {
                     let _ = entered.send(());
@@ -8368,6 +8380,7 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
                 self.out.lock().expect("sink lock").extend_from_slice(buf);
                 Ok(buf.len())
             }
+            // WO-209: nothing is buffered here.
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
