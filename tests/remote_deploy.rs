@@ -275,8 +275,10 @@ fn auto_allow_session_lets_second_read_through() {
         .args([
             "ssh",
             TARGET,
-            // WO-311: run the binary under test from the fixture's root-owned
-            // install (production lane), not a user-writable scp copy.
+            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: superseded: the fixture installs the binary under test, so
+            // nothing is streamed and no stale copy is reached. Run it from that
+            // root-owned install (production lane), not a user-writable scp copy.
             "--deploy",
             "never",
             "--auto",
@@ -474,8 +476,10 @@ fn interactive_operator_grants_locally() {
         .args([
             "ssh",
             TARGET,
-            // WO-311: run the binary under test from the fixture's root-owned
-            // install (production lane), not a user-writable scp copy.
+            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: superseded: the fixture installs the binary under test, so
+            // nothing is streamed and no stale copy is reached. Run it from that
+            // root-owned install (production lane), not a user-writable scp copy.
             "--deploy",
             "never",
             "--auto-worker-uid",
@@ -866,7 +870,9 @@ fn hivebus_seed_placed_0600_and_fingerprint_printed() {
             .args([
                 "ssh",
                 TARGET,
-                // WO-311: run the binary under test from the fixture's
+                // WO-153@v1: stream the binary under test; an installed remote
+                // copy would test stale code and conflicts with the never-deploy test.
+                // WO-311: superseded: run the binary under test from the fixture's
                 // root-owned install (production lane); a fresh copy per test,
                 // never a stale installed release.
                 "--deploy",
@@ -1049,8 +1055,10 @@ fn hivebus_accepts_bulwark_seed_and_derives_same_fingerprint() {
         .args([
             "ssh",
             TARGET,
-            // WO-311: run the binary under test from the fixture's root-owned
-            // install (production lane), not a user-writable scp copy.
+            // WO-153@v1: stream the binary under test; an installed remote
+            // copy would test stale code and conflicts with the never-deploy test.
+            // WO-311: superseded: run the binary under test from the fixture's
+            // root-owned install (production lane), not a user-writable scp copy.
             "--deploy",
             "never",
             "--auto",
@@ -1189,8 +1197,10 @@ fn auto_worker_uid_runs_as_anonymous_uid_no_orphan() {
         .args([
             "ssh",
             TARGET,
-            // WO-311: run the binary under test from the fixture's root-owned
-            // install (production lane), not a user-writable scp copy.
+            // WO-153@v1: stream the binary under test, not an installed remote copy.
+            // WO-311: superseded: the fixture installs the binary under test, so
+            // nothing is streamed and no stale copy is reached. Run it from that
+            // root-owned install (production lane), not a user-writable scp copy.
             "--deploy",
             "never",
             "--auto",

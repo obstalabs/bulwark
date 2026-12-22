@@ -110,10 +110,12 @@ impl RemoteLaneFixture {
         Self::build(true)
     }
 
+    // WO-311: build the lane around a root-owned or deliberately user-owned engine.
     fn build(user_writable_engine: bool) -> Self {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
+            // WO-311: any root login may run this proof.
             "run this root proof as root (plain sudo or a root login)"
         );
         let worker_uid = fixture_worker_uid();
@@ -562,6 +564,7 @@ impl GateLaneFixture {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
+            // WO-311: any root login may run this proof.
             "run this root proof as root (plain sudo or a root login)"
         );
         let worker_uid = fixture_worker_uid();
@@ -772,6 +775,7 @@ impl MissingLaneFixture {
         assert_eq!(
             unsafe { libc::geteuid() },
             0,
+            // WO-311: any root login may run this proof.
             "run this root proof as root (plain sudo or a root login)"
         );
         let worker_uid = fixture_worker_uid();
@@ -1679,6 +1683,7 @@ struct LoopbackSshd {
     cases: Cell<usize>,
 }
 
+// WO-209: one loopback sshd serves the lifetime proofs.
 impl LoopbackSshd {
     // WO-209: bring up the server and prove the login reaches the engine and sudo.
     fn new() -> Self {
@@ -2137,6 +2142,7 @@ exec {SSH_CLIENT} -F /dev/null -p "$port" -i '{key}' -o IdentitiesOnly=yes \
 
 // WO-209: kill the server and everything it started, then remove every file.
 impl Drop for LoopbackSshd {
+    // WO-209: sweep the namespace before stopping the server.
     fn drop(&mut self) {
         self.sweep_namespace(false);
         if let Some(mut sshd) = self.sshd.take() {
@@ -2161,6 +2167,7 @@ struct SshCase<'a> {
     launcher: Cell<Option<i32>>,
 }
 
+// WO-209: one dispatch through the loopback server.
 impl SshCase<'_> {
     // WO-209: read case evidence; absent files read as empty.
     fn contents(&self, relative: &str) -> String {
@@ -2249,7 +2256,9 @@ struct CaseCleanup<'a> {
     launcher: Option<i32>,
 }
 
+// WO-209: clean up one case on every exit path.
 impl Drop for CaseCleanup<'_> {
+    // WO-209: sweep the case's processes, then its directories.
     fn drop(&mut self) {
         self.sshd.sweep_namespace(true);
         if let Some(launcher) = self.launcher {
@@ -2371,6 +2380,7 @@ struct ObservedSshTree {
     scope: PathBuf,
 }
 
+// WO-209: watch the remote tree of one dispatch.
 impl ObservedSshTree {
     // WO-209: establish fixture readiness entirely with evidence available at f2d6d6b.
     fn observe(case: &SshCase<'_>, pty: bool) -> Self {

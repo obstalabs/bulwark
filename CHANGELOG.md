@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-308: record the corrected macOS consent text. --> macOS `--consent socket` is documented as asking at startup, once for each file and directory the protected paths resolve to, never mid-run.
 - <!-- WO-320: record the corrected receipt and privileged-run examples. --> Receipt and privileged-run examples now pass the path checks: receipts go to a root-owned directory and root runs use a root-owned copy.
 - <!-- WO-318: record the corrected manual install and engine-ownership text. --> The manual Linux install works as printed and verifies the checksum first, and the containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
+<!-- WO-329: source comments now cite the work orders behind the 0.13.0 changes; no code changed. -->
 
 ## [0.12.0] - 2026-11-20
 

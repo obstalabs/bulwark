@@ -13,7 +13,7 @@
 //! the agent only ever observes the syscall result.
 
 use crate::protect::InodeKey;
-// WO-316: consent outcomes map onto the declared receipt sources.
+// WO-316@v2: consent outcomes map onto the declared receipt sources.
 #[cfg(any(target_os = "linux", test))]
 use crate::receipt::ReceiptSource;
 
@@ -100,9 +100,9 @@ pub enum Source {
 
 // WO-8@v1: serialize decision sources for receipt records.
 impl Source {
-    // WO-8@v1: expose the stable receipt source for each decision source.
+    // WO-8@v1: expose the stable wire label for each decision source.
     // WO-173@v2: Linux-only: fanotify receipts serialize consent provenance.
-    // WO-316: map to the declared source, which owns the JSON label.
+    // WO-316@v2: map to the declared source, which owns the JSON label.
     #[cfg(any(target_os = "linux", test))]
     pub fn receipt_source(self) -> ReceiptSource {
         // WO-313: serialize the new socket failure sources alongside existing labels.
@@ -310,7 +310,7 @@ impl<P: ConsentProvider> crate::gate::ConsentDecider for CachingProvider<P> {
 mod tests {
     use super::*;
 
-    // WO-316: consent outcomes keep the receipt strings they had before the closed type.
+    // WO-316@v2: consent outcomes keep the receipt strings they had before the closed type.
     #[test]
     fn consent_sources_keep_their_receipt_labels() {
         for (source, label) in [

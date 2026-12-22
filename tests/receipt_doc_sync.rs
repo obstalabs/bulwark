@@ -1,11 +1,11 @@
 //! Hold docs/policy-receipts.md to the declared receipt sources, in both directions.
 //!
-//! WO-316: Rust writers cannot use an undeclared source because `Receipt` carries
+//! WO-316@v2: Rust writers cannot use an undeclared source because `Receipt` carries
 //! the closed type, so no Rust code is read here. The macOS gate is Swift and writes
 //! its own receipts, so `EdgeSource` lists its labels by hand, and a snapshot of the
 //! lines in es_gate.swift that mention a source fails when one of them changes.
 
-// WO-316: compile the shipped declarations, not a copy of them.
+// WO-316@v2: compile the shipped declarations, not a copy of them.
 #[path = "../src/receipt/source.rs"]
 mod source;
 
@@ -16,22 +16,24 @@ const SWIFT: &str = include_str!("../macos-es-proof/es_gate.swift");
 const LINUX: &str = "### Linux sources";
 const MACOS: &str = "### macOS sources";
 
+// WO-316@v2: the labels the Linux code declares.
 fn linux_labels() -> Vec<&'static str> {
     ReceiptSource::LINUX.iter().map(|s| s.as_str()).collect()
 }
 
+// WO-316@v2: the labels declared for the macOS gate.
 fn edge_labels() -> Vec<&'static str> {
     EdgeSource::ALL.iter().map(|s| s.as_str()).collect()
 }
 
-// WO-316: macOS receipts come from the Swift gate and from the shared Rust writers.
+// WO-316@v2: macOS receipts come from the Swift gate and from the shared Rust writers.
 fn macos_labels() -> Vec<&'static str> {
     let mut labels = edge_labels();
     labels.extend(ReceiptSource::MACOS.iter().map(|s| s.as_str()));
     labels
 }
 
-// WO-316: read the first column of the one table under `heading`.
+// WO-316@v2: read the first column of the one table under `heading`.
 fn documented(doc: &str, heading: &str) -> Vec<String> {
     let mut lines = doc.lines().skip_while(|line| *line != heading);
     assert!(lines.next().is_some(), "missing heading {heading:?}");
@@ -48,13 +50,13 @@ fn documented(doc: &str, heading: &str) -> Vec<String> {
                 .strip_prefix('`')
                 .and_then(|cell| cell.strip_suffix('`'))
                 .unwrap_or_else(|| panic!("{heading}: source {cell:?} is not in backticks"));
-            // WO-316: the empty source is written as `""` so its row stays visible.
+            // WO-316@v2: the empty source is written as `""` so its row stays visible.
             if label == r#""""# { "" } else { label }.to_string()
         })
         .collect()
 }
 
-// WO-316: name every label that is missing, stale, documented twice or declared twice.
+// WO-316@v2: name every label that is missing, stale, documented twice or declared twice.
 fn drift(doc: &str, heading: &str, declared: &[&str]) -> Vec<String> {
     let rows = documented(doc, heading);
     let missing = declared
@@ -78,6 +80,7 @@ fn drift(doc: &str, heading: &str, declared: &[&str]) -> Vec<String> {
     missing.chain(stale).chain(repeated).chain(shared).collect()
 }
 
+// WO-316@v2: each declared source and each documented row match one to one.
 #[test]
 fn every_source_has_one_row_and_every_row_has_a_source() {
     let mut problems = drift(DOC, LINUX, &linux_labels());
@@ -85,7 +88,7 @@ fn every_source_has_one_row_and_every_row_has_a_source() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-// WO-316: show that the check fails, by name, for each kind of drift and each row.
+// WO-316@v2: show that the check fails, by name, for each kind of drift and each row.
 #[test]
 fn drift_is_reported_with_the_label() {
     for (heading, declared) in [(LINUX, linux_labels()), (MACOS, macos_labels())] {
@@ -127,7 +130,7 @@ fn drift_is_reported_with_the_label() {
     }
 }
 
-// WO-316: every es_gate.swift line that contains the word "source" in any case,
+// WO-316@v2: every es_gate.swift line that contains the word "source" in any case,
 // trimmed, in order, comments included. The point is to make a person look when one
 // changes; nothing here understands Swift. A label set on a line without that word
 // is NOT seen, for example the second line of a split conditional.
@@ -174,7 +177,7 @@ source.resume()
 signalSources.append(source)
 "##;
 
-// WO-316: the labels a person read in the lines above. Update this with them.
+// WO-316@v2: the labels a person read in the lines above. Update this with them.
 const SWIFT_LABELS: [&str; 7] = [
     "edge-error",
     "outside-tree",
@@ -189,7 +192,7 @@ const REVIEW: &str = "The source lines of macos-es-proof/es_gate.swift changed. 
     for new or removed labels, update EdgeSource and the macOS table in \
     docs/policy-receipts.md, then update SWIFT_SOURCE_LINES and SWIFT_LABELS.";
 
-// WO-316: report the span between the first and the last line that differ.
+// WO-316@v2: report the span between the first and the last line that differ.
 fn swift_changes(swift: &str) -> Vec<String> {
     let old: Vec<&str> = SWIFT_SOURCE_LINES.trim().lines().collect();
     let new: Vec<&str> = swift
@@ -207,12 +210,14 @@ fn swift_changes(swift: &str) -> Vec<String> {
     removed.chain(added).collect()
 }
 
+// WO-316@v2: a changed source line in the Swift gate asks for a review.
 #[test]
 fn swift_source_lines_are_unchanged() {
     let changes = swift_changes(SWIFT);
     assert!(changes.is_empty(), "{REVIEW}\n{}", changes.join("\n"));
 }
 
+// WO-316@v2: the declared gate labels equal the ones read from the gate.
 #[test]
 fn edge_sources_are_the_labels_read_in_the_swift_gate() {
     let sorted = |mut labels: Vec<&'static str>| {
@@ -222,7 +227,7 @@ fn edge_sources_are_the_labels_read_in_the_swift_gate() {
     assert_eq!(sorted(edge_labels()), sorted(SWIFT_LABELS.to_vec()));
 }
 
-// WO-316: show the three kinds of change on text in memory; the Swift file is read-only.
+// WO-316@v2: show the three kinds of change on text in memory; the Swift file is read-only.
 #[test]
 fn swift_source_line_changes_are_reported() {
     let replace = |from: &str, to: &str| {
@@ -250,7 +255,7 @@ fn swift_source_line_changes_are_reported() {
     assert_eq!(swift_changes(&with_new), [r#"+ source = "added""#]);
 }
 
-// WO-316: these strings are in receipts people already have; none may change.
+// WO-316@v2: these strings are in receipts people already have; none may change.
 #[test]
 fn source_strings_are_pinned() {
     assert_eq!(
@@ -286,7 +291,7 @@ fn source_strings_are_pinned() {
     );
 }
 
-// WO-316: the one parse function recognizes the edge labels and keeps the rest.
+// WO-316@v2: the one parse function recognizes the edge labels and keeps the rest.
 #[test]
 fn recorded_labels_parse_without_loss() {
     for &edge in EdgeSource::ALL {

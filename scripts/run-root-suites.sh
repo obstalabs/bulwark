@@ -21,22 +21,31 @@ set -euo pipefail
 # --- hivebus pin (WO-311 criterion 3) ---------------------------------------
 # Version determined from the hivebus repo's v0.3.2 tag, which carries the
 # `answer --signing-key --print-public-key` surface the cross-tool proof needs.
+# WO-311: pin the hivebus release the cross-tool proof runs against.
 HIVEBUS_VERSION="0.3.2"
 # sha256 of the linux release tarballs, from https://github.com/obstalabs/hivebus/releases/download/v0.3.2/checksums.txt
+# WO-311: the x86_64 tarball's published checksum.
 HIVEBUS_SHA256_X86_64="b5c91b815959bbe15c67c7857d2da5f10665f3dd26cb1014b2413f3618d594b7"
+# WO-311: the arm64 tarball's published checksum.
 HIVEBUS_SHA256_ARM64="f47d4aed7f8a6c0bde77d55780926b7086e5109c18b6e4ea664187ecb27ae971"
 
+# WO-311: the login the localhost ssh suites use.
 TEST_USER="${BULWARK_TEST_USER:-nullbot}"
 
 # The caller's PATH (`sudo env PATH=...`, a stripped login) often lacks the system
 # admin directories that hold useradd, visudo and sshd; the runner must not depend on it.
+# WO-311: do not depend on the caller's PATH for the admin tools.
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
+# WO-311: prefix runner progress lines.
 log() { printf '[run-root-suites] %s\n' "$*"; }
+# WO-311: a setup failure stops the run with a message.
 die() { printf '[run-root-suites] FATAL: %s\n' "$*" >&2; exit 1; }
 
 # One temp root for everything this run stages, removed on every exit path (die included).
+# WO-311: one staging root, removed on every exit path.
 WORK_TMP=""
+# WO-311: remove the staging root if it was made.
 cleanup() { [ -z "$WORK_TMP" ] || rm -rf "$WORK_TMP"; }
 trap cleanup EXIT
 
@@ -64,6 +73,7 @@ WORK_TMP="$(mktemp -d /var/tmp/bulwark-root-suites-work.XXXXXX)"
 TEST_TOOLS_BASE="/usr/local/libexec/bulwark-test"
 
 # Fail unless <path> and every ancestor up to / is root-owned and not group/other-writable.
+# WO-311: refuse a tools path a non-root user could swap.
 require_root_owned_chain() {
     local p="$1" st owner mode
     while :; do
@@ -77,6 +87,7 @@ require_root_owned_chain() {
     done
 }
 
+# WO-311: create the root-only tools base and check its chain.
 ensure_tools_base() {
     install -d -m 755 -o root -g root "$TEST_TOOLS_BASE"
     require_root_owned_chain "$TEST_TOOLS_BASE"
@@ -90,6 +101,7 @@ ensure_tools_base() {
 # its ssh). Shims and file live in WORK_TMP, a fresh root-only (0700) directory
 # removed by the EXIT trap: a stale localhost host key (a re-imaged VM) cannot
 # fail the proof, root's own known_hosts is never edited, and nothing persists.
+# WO-311: keep the runner's host keys out of root's known_hosts.
 setup_ssh_shim() {
     local tool real bindir known_hosts
     bindir="$WORK_TMP/bin"
@@ -108,6 +120,7 @@ setup_ssh_shim() {
 }
 
 # --- localhost-ssh + sudo for the test user (WO-311 criterion 5) ------------
+# WO-311: provision the test user, key, sudo rule and sshd.
 setup_ssh() {
     id "$TEST_USER" >/dev/null 2>&1 || useradd -m "$TEST_USER"
     local home grp
@@ -181,6 +194,7 @@ setup_ssh() {
 # the pinned version. Reads the output into a variable and matches it with a
 # here-string: `| grep -q` can close the pipe early and fail the pipeline under
 # pipefail. Tolerates compact or pretty-printed JSON.
+# WO-311: accept only the pinned hivebus version.
 hivebus_is_pinned() {
     local bin="$1" out
     command -v "$bin" >/dev/null 2>&1 || return 1
@@ -189,6 +203,7 @@ hivebus_is_pinned() {
 }
 
 # --- pinned hivebus (WO-311 criterion 3): missing fails loudly, never skips --
+# WO-311: install the pinned hivebus or fail loudly.
 setup_hivebus() {
     local arch goarch sha
     arch="$(uname -m)"
@@ -246,6 +261,7 @@ fill HIVEBUS_SHA256_* in this script"
 }
 
 # --- build + run the remote suites (WO-311 criterion 5) --------------------
+# WO-311: build, then run each remote suite in turn.
 run_suites() {
     local logdir
     logdir="/var/tmp/bulwark-root-suites-$(date +%Y%m%d-%H%M%S)"

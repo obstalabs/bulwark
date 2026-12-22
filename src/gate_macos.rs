@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::allowlist::AllowList;
 use crate::consent::{ConsentRequest, Source, Verdict};
 use crate::protect::{InodeKey, ProtectedSet};
-// WO-316: record the edge death with a declared source.
+// WO-316@v2: record the edge death with a declared source.
 use crate::receipt::{Decision, Receipt, ReceiptLog, ReceiptSource};
 // WO-292@v1: the read floor installed through the stopped-child sequence.
 use crate::sandbox_floor::FloorLaunch;
@@ -815,7 +815,7 @@ fn record_edge_death(
         path: "",
         ancestry: "",
         reason: &format!("ES edge exited abnormally ({status}); {detail}"),
-        // WO-316: name the declared source.
+        // WO-316@v2: name the declared source.
         source: ReceiptSource::Integrity,
         would_deny: false, // WO-240@v1: only watch receipts carry the flag.
     });

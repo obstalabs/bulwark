@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-// WO-316: read recorded labels through the shared parser.
+// WO-316@v2: read recorded labels through the shared parser.
 use crate::receipt::RecordedSource;
 
 // WO-5@v1: make policy matching and decision audit output deterministic.
@@ -21,7 +21,7 @@ struct Row {
     ts_ms: u128,
     pid: i64,
     decision: String,
-    // WO-316: recorded labels enter through one parse function.
+    // WO-316@v2: recorded labels enter through one parse function.
     source: RecordedSource,
     path: String,
     ancestry: String,
@@ -103,7 +103,7 @@ fn parse_row(line: &str) -> Option<Row> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(-1),
         decision: text("decision")?,
-        // WO-316: an unknown label is kept as recorded; a missing one reads as "".
+        // WO-316@v2: an unknown label is kept as recorded; a missing one reads as "".
         source: RecordedSource::parse(text("source").unwrap_or_default()),
         path: text("path").unwrap_or_else(|| "?".to_string()),
         ancestry: text("ancestry").unwrap_or_default(),
@@ -411,7 +411,7 @@ pub fn render(path: &Path, json: bool) -> Result<(usize, usize, usize)> {
                 r.ts_ms,
                 r.pid,
                 r.decision,
-                // WO-316: print the label exactly as recorded.
+                // WO-316@v2: print the label exactly as recorded.
                 r.source.as_str(),
                 r.path,
                 r.ancestry
@@ -446,7 +446,7 @@ fn json_escape(s: &str) -> String {
 mod tests {
     use super::*;
 
-    // WO-316: a label Rust does not know must reach the reader exactly as recorded.
+    // WO-316@v2: a label Rust does not know must reach the reader exactly as recorded.
     #[test]
     fn recorded_source_labels_are_never_dropped() {
         for label in [
