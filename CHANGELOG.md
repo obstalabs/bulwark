@@ -6,75 +6,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Fixed
-- <!-- WO-232@v2: isolate remote consent FIFOs from the resolved worker. --> Direct remote gates reject FIFOs with group or other permission bits. They require a distinct non-root worker unless `--allow-root` explicitly bypasses owner isolation.
-- <!-- WO-315: keep privileged SSH receipts in trusted engine state. --> Root `bulwark ssh` dispatches default to the engine state directory, so a preserved user home or XDG state directory no longer blocks dispatch.
-- <!-- WO-325: record the default receipts path for audited root launches. --> With `audit = true` and no `--receipts`, root `bulwark launch` writes `launch-<timestamp-ms>-<pid>.jsonl` under `/var/lib/bulwark/watch` on Linux and `/private/var/lib/bulwark/watch` on macOS, and prints the path at startup.
-- <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends dispatch receipts locally and accepts `--receipts FILE` to select the destination.
-<!-- WO-325: record the corrected launch help text. -->
-- `bulwark launch --help` names the Linux and macOS default receipts directories for root launches.
-<!-- WO-321: record the reconciled read-boundary statements. -->
-- Boundary statements corrected against the code: delegation, directory coverage per platform, how tree membership is decided, the fail-closed macOS exception, how `--hardened` relates to the gate, and which mode needs root.
-<!-- WO-308: record the corrected macOS consent text. -->
-- The docs now say macOS `--consent socket` asks at startup, once for each file and directory the protected paths resolve to, and never mid-run, instead of saying it is unavailable.
-- <!-- WO-316: record the timestamp failure format and source reference. --> Rust-written receipts, including dispatch and summary records, record a failed clock read as `ts_ms: null` with `clock_error: true`, and the receipt reference lists each platform’s source values.
-- <!-- WO-316: compare the documented macOS sources with the Swift gate. --> A test fails when a line that mentions a receipt source changes in the Swift gate, so the documented macOS sources are reviewed.
-<!-- WO-307: record the macOS socket default that passes the existing ancestor check. -->
-- The macOS root consent socket defaults to `/private/var/bulwark/consent.sock`.
-- <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> The Linux crash watcher preserves the shutdown grace when a signal reaches the supervisor's process group.
-<!-- WO-209@v1: bound how long the remote tree outlives a stopped or lost dispatch. -->
-- `bulwark ssh` ends the supervised remote tree within 25 seconds of a local stop (SIGTERM, SIGINT, SIGHUP or SIGKILL) or a cut or silent link, in both PTY and streamed consent dispatches.
-<!-- WO-320: record the corrected receipt and privileged-run examples. -->
-- The receipt and privileged-run examples now obey the path checks: receipts go to a root-owned directory, root runs use a root-owned copy, and the notes state which macOS checks are in 0.12.0.
-<!-- WO-318: record the corrected manual install and engine-ownership text. -->
-- The documented manual Linux install now works as printed: it names the directory the archive extracts into and verifies the checksum first. The containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
+- <!-- WO-209@v1: bound how long the remote tree outlives a stopped or lost dispatch. --> A stopped or disconnected `bulwark ssh` consent run now stops the remote agent and everything it started, within 25 seconds. This covers a local SIGTERM, SIGINT, SIGHUP or SIGKILL and a cut or silent link, with or without a terminal.
+- <!-- WO-317: document bounded remote receipt delivery. --> Decisions in a `bulwark ssh` consent run are now recorded on the remote host, with its name and the run ID. The remote side reports lost records as it exits, and the client says the record may be incomplete when the remote side did not end normally.
+- <!-- WO-325: record the default receipts path for audited root launches. --> <!-- WO-325: record the corrected launch help text. --> `bulwark launch` now starts with its default settings: with `audit = true` and no `--receipts`, a root launch writes `launch-<timestamp-ms>-<pid>.jsonl` under `/var/lib/bulwark/watch` (`/private/var/lib/bulwark/watch` on macOS) and prints the path. `bulwark launch --help` names both directories.
+- <!-- WO-315: keep privileged SSH receipts in trusted engine state. --> A preserved user home or XDG state directory no longer blocks a root `bulwark ssh` dispatch: its receipts go to the engine state directory by default.
+- <!-- WO-307: record the macOS socket default that passes the existing ancestor check. --> The macOS root consent socket now defaults to `/private/var/bulwark/consent.sock`.
+- <!-- WO-233@v2: preserve the graceful drain when signals reach the crash watcher. --> On Linux, a signal to the supervisor's process group no longer cuts short the shutdown grace.
+- <!-- WO-300@v1: record that a stale, child-held consent lock no longer refuses a new run. --> A new consent-socket run is no longer refused because a just-started child still held the previous run's lock.
+
+### Added
+- <!-- WO-315: persist the local SSH dispatch receipt. --> `bulwark ssh` appends a dispatch receipt locally, and `--receipts FILE` selects where.
 
 ### Changed
-- <!-- WO-317: document bounded remote receipt delivery. --> `bulwark ssh` consent runs persist file-decision receipts with the remote nodename and run ID; the remote engine reports lost records as it exits, and the client says the record may be incomplete when the remote side did not end normally.
-<!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. -->
-- Remote-consent tests assert the first protected read was denied (non-zero exit, kernel denial text, and a `decision:deny` receipt for the protected inode stamped strictly earlier than the relay's `allow-session` grant) and that the cache-allow receipt is not earlier than that grant, so premature cache authorization or an allow-everything remote gate fails. The SSH deploy tests assert that the local operator received the prompt-lane consent prompt for the protected file on stderr before the grant, that pre-grant reads stay denied, and that the relayed allow decision and post-grant read occur only after the grant (the SSH path writes no receipts file).
-<!-- WO-314@v1: record the kernel-accepted response and the new receipt markers. -->
-- Linux permission receipts now report the response accepted by fanotify, identify failed responses, and flag truncated ancestry, lossy paths, and unlinked paths.
-<!-- WO-311@v6: self-contained remote root suites; production-lane fixture roots under a fully root-owned base so the guard's ancestor walk passes; real hivebus v0.3.2 pins and linux asset name; the root runner no longer depends on its host's keys, PATH or an existing hivebus. -->
-- The remote root suites are self-contained: the dist deploy fetches from a test-local loopback release server via a debug-only release-URL seam (with a checksum-mismatch refusal) instead of GitHub, the gate runs a fixture-installed root-owned engine whose every ancestor directory is root-owned and not group/other-writable rather than the ownership waiver, the cross-tool hivebus proof requires a pinned hivebus (the v0.3.2 release, checksum-verified for both architectures) and fails loudly when it is missing, and `scripts/run-root-suites.sh` provisions localhost-ssh and runs all three remote suites on both VM architectures without depending on the caller's PATH, an existing root ssh key or test-user group, or a pre-installed hivebus build (the proof runs against the pinned hivebus installed into a script-owned root-only directory, never the host's own, and every localhost ssh and scp uses a script-owned known_hosts file kept in a per-run directory that is removed on exit).
+- <!-- WO-314@v1: record the kernel-accepted response and the new receipt markers. --> Linux permission receipts report the response the kernel accepted, identify failed responses, and flag truncated ancestry, lossy paths and unlinked paths.
 - Consent socket denial receipts distinguish channel errors and malformed verdicts from expired deadlines.
-<!-- WO-303@v2: record the stricter residual test and the root suite's CI probe. -->
-- The Linux SCM_RIGHTS residual test requires Python 3.9+ with `socket.recv_fds` and retries connection refusals. CI reports the root suite's Python version, `recv_fds` support, cgroup filesystem type, and kernel release.
-<!-- WO-283@v1: pin the inherited-descriptor closure and its documented residual. -->
-- Linux root tests pin that a descriptor the launcher leaves open is closed before the
-  agent runs, and document that a descriptor passed later over a Unix socket from outside
-  the supervised tree remains readable.
-<!-- WO-289@v2: record the stronger Linux denial assertion and the macOS waiver guidance. -->
-- The Linux inherited-descriptor test checks the direct-read denial text, and the macOS guide explains why the engine waiver is for development only.
-<!-- WO-291@v3: record the internal compiler ahead of its launch integration. -->
-- Added an internal read-floor profile compiler for the upcoming macOS hardened mode.
-<!-- WO-292@v1: record the internal install path ahead of the CLI flag. -->
-- Added an internal macOS launcher that installs the read floor before the agent runs and
-  does not start the agent unless the floor is confirmed; not yet reachable from the CLI.
-<!-- WO-302@v1: record the loader-variable refusal on the internal floor path. -->
-- The internal macOS read-floor launcher refuses to start when the agent's environment
-  contains a `DYLD_` loader variable, which would load code before the floor applies.
-<!-- WO-294@v1: record the pull-request check for published sections. -->
-- CI refuses a pull request that adds lines to an already-released changelog section.
-<!-- WO-295: record that required Rust checks and release builds use a fixed compiler. -->
-- CI and release builds use a pinned Rust toolchain.
-<!-- WO-296: record the single command for running both macOS release seals. -->
-- macOS release tooling writes the two hardware-seal commands to `run-seals.sh`.
-<!-- WO-300@v1: record that a stale, child-held consent lock no longer refuses a new run. -->
-- A consent-socket bind retries instead of reporting another live run when the old lock was already removed but a just-forked child still held it.
-<!-- WO-301@v2: record that CI now lints the fault-injection build. -->
-- Linux CI runs clippy on the `fault-injection` build, which now compiles cleanly under Rust 1.100.0.
+- <!-- WO-316: record the timestamp failure format and source reference. --> A receipt written by the engine records a failed clock read as `ts_ms: null` with `clock_error: true`, and the receipt reference lists each platform's source values.
+- <!-- WO-295: record that required Rust checks and release builds use a fixed compiler. --> CI and release builds use a pinned Rust toolchain.
+- <!-- WO-291@v3: record the internal compiler ahead of its launch integration. --> <!-- WO-292@v1: record the internal install path ahead of the CLI flag. --> <!-- WO-302@v1: record the loader-variable refusal on the internal floor path. --> Internal groundwork for a macOS hardened mode (a read floor installed before the agent runs, refusing `DYLD_` loader variables); it cannot be used from the command line yet.
+- <!-- WO-296: record the single command for running both macOS release seals. --> macOS release tooling writes both hardware-check commands to one script.
+- <!-- WO-294@v1: record the pull-request check for published sections. --> CI refuses changes that add lines to a released changelog section.
+- <!-- WO-301@v2: record that CI now lints the fault-injection build. --> CI lints the fault-injection test build.
+- <!-- WO-316: compare the documented macOS sources with the Swift gate. --> Tests: a change to a receipt-source line in the macOS gate fails until the documented sources are reviewed.
+- <!-- WO-225: record the first-read denial, grant-timestamp, and prompt-lane assertions in the remote-consent tests. --> Tests: remote consent must deny the first read and prompt the local operator before any allow.
+- <!-- WO-311@v6: self-contained remote root suites; production-lane fixture roots under a fully root-owned base so the guard's ancestor walk passes; real hivebus v0.3.2 pins and linux asset name; the root runner no longer depends on its host's keys, PATH or an existing hivebus. --> Tests: the remote root suites are self-contained and run on both Linux architectures with `scripts/run-root-suites.sh`.
+- <!-- WO-303@v2: record the stricter residual test and the root suite's CI probe. --> <!-- WO-283@v1: pin the inherited-descriptor closure and its documented residual. --> <!-- WO-289@v2: record the stronger Linux denial assertion and the macOS waiver guidance. --> Tests and docs: a descriptor the launcher leaves open is closed before the agent runs, one passed in later over a Unix socket from outside the supervised tree stays readable, and the macOS guide explains why the engine waiver is for development only.
 
 ### Security
-<!-- WO-304@v1: record the reviewed supply-chain exception and why bulwark is not affected. -->
-- The supply-chain check carries one documented exception, RUSTSEC-2026-0620: it affects
-  curve25519-dalek's AVX-512 backend, which in the 4.x line is built only on nightly; bulwark
-  builds on a pinned stable toolchain and never compiles it.
-<!-- WO-284: record that macOS runs authenticate the gate before spawning it. -->
-- macOS: `bulwark run` and `bulwark launch` verify the Endpoint Security gate
-  bundle against the `install-root` signing requirement before starting the gate,
-  including when `--allow-user-writable-engine` is set. There is no switch to accept
-  a gate signed by another team; the check adds about 150 ms to each start.
+- <!-- WO-232@v2: isolate remote consent FIFOs from the resolved worker. --> A direct remote gate refuses consent lanes the agent could open: FIFOs with group or other permission bits are rejected, and a distinct non-root worker is required unless `--allow-root` explicitly gives up that isolation.
+- <!-- WO-284: record that macOS runs authenticate the gate before spawning it. --> On macOS, `bulwark run` and `bulwark launch` verify the Endpoint Security gate's signature before starting it, including with `--allow-user-writable-engine`. A gate signed by another team is refused; the check adds about 150 ms to each start.
+- <!-- WO-304@v1: record the reviewed supply-chain exception and why bulwark is not affected. --> The supply-chain check carries one documented exception, RUSTSEC-2026-0620: it affects a curve25519-dalek backend that bulwark's pinned stable toolchain never compiles.
+
+### Documentation
+- <!-- WO-321: record the reconciled read-boundary statements. --> Boundary statements are corrected against the code: delegation, directory coverage per platform, how tree membership is decided, the macOS fail-closed exception, how `--hardened` relates to the gate, and which mode needs root.
+- <!-- WO-308: record the corrected macOS consent text. --> macOS `--consent socket` is documented as asking at startup, once for each file and directory the protected paths resolve to, never mid-run.
+- <!-- WO-320: record the corrected receipt and privileged-run examples. --> Receipt and privileged-run examples now pass the path checks: receipts go to a root-owned directory and root runs use a root-owned copy.
+- <!-- WO-318: record the corrected manual install and engine-ownership text. --> The manual Linux install works as printed and verifies the checksum first, and the containment notes no longer say the Homebrew formula installs a root-owned engine by itself.
 
 ## [0.12.0] - 2026-11-20
 

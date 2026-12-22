@@ -138,8 +138,7 @@ team `NX2ATXN74T` and bundle identifier `dev.obstalabs.bulwark.es-gate`. If sign
 verification fails, it removes the installed bundle and reports the error.
 
 <!-- WO-284: document the startup signature check and the ownership waiver's scope. -->
-Not in 0.12.0 (there only `bulwark install-root` verifies the gate): from the next
-release, before starting the gate, `bulwark run` and `bulwark launch` apply the same strict
+From 0.13.0 (in 0.12.0 only `bulwark install-root` verifies the gate), before starting the gate, `bulwark run` and `bulwark launch` apply the same strict
 signature check to the app bundle containing the resolved gate executable.
 `--allow-user-writable-engine` waives only the ownership and writability checks.
 There is no switch that relaxes the signature requirement: a gate you build and
