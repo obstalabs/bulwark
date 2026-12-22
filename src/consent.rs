@@ -77,6 +77,7 @@ pub struct ConsentRequest {
 // WO-8@v1: record whether a decision came from an operator, cache, or fallback.
 /// How a verdict was reached, for the receipt log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// WO-313: preserve the cause of a failed socket consent in its receipt.
 pub enum Source {
     /// A live operator answered.
     Operator,
@@ -84,6 +85,12 @@ pub enum Source {
     Cache,
     /// No answer within the deadline — denied.
     Timeout,
+    /// The consent channel failed or closed before a verdict arrived.
+    // WO-313: distinguish transport failure from an expired deadline.
+    ChannelError,
+    /// The operator's reply could not be accepted as a verdict.
+    // WO-313: distinguish malformed replies from valid operator decisions.
+    MalformedVerdict,
     /// No interactive provider configured — denied.
     Static,
 }
@@ -93,11 +100,14 @@ impl Source {
     // WO-8@v1: expose the stable wire label for each decision source.
     // WO-173@v2: Linux-only: fanotify receipts serialize consent provenance.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    // WO-313: serialize the new socket failure sources alongside existing labels.
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Operator => "operator",
             Source::Cache => "cache",
             Source::Timeout => "timeout",
+            Source::ChannelError => "channel-error",
+            Source::MalformedVerdict => "malformed-verdict",
             Source::Static => "static",
         }
     }

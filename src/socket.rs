@@ -783,6 +783,7 @@ impl SocketProvider {
     /// cut-off (arrival + consent timeout), shared with the write/read phases, so
     /// a queued request is bounded to what remains of its own consent window.
     // WO-154@v1: bound operator acceptance by the request's absolute deadline.
+    // WO-313: reserve an empty accept result for actual deadline expiry.
     fn accept_operator_for(&self, deadline: std::time::Instant) -> Result<Option<UnixStream>> {
         let lfd = self.listener.as_raw_fd();
         loop {
@@ -791,7 +792,8 @@ impl SocketProvider {
             // down, abandon the operator wait and deny (the poll cap below
             // bounds how long until we notice).
             if crate::gate::shutdown_requested() || crate::gate::draining() {
-                return Ok(None);
+                // WO-313: shutdown interrupts the channel wait before expiry.
+                return Err(anyhow!("consent wait interrupted by shutdown"));
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
@@ -1032,6 +1034,7 @@ impl SocketProvider {
     /// one at a time, or overflows the verdict line is denied at (or before) the
     /// deadline, never blocked past it.
     // WO-154@v1: share one absolute deadline across accept, write, and read.
+    // WO-313: report the phase's failure cause while denying failed requests.
     fn request_for(&mut self, req: &ConsentRequest, timeout: Duration) -> (Verdict, Source) {
         // WO-154@v1: ONE absolute deadline per request (arrival + timeout),
         // shared by accept, write and read and never reset per phase.
@@ -1041,7 +1044,8 @@ impl SocketProvider {
             Ok(None) => return (Verdict::Deny, Source::Timeout),
             Err(e) => {
                 self.warn(&format!("consent socket error: {e}; denying"));
-                return (Verdict::Deny, Source::Timeout);
+                // WO-313: acceptance failures end the channel wait immediately.
+                return (Verdict::Deny, Source::ChannelError);
             }
         };
         // Keep the stream non-blocking: every read/write below is gated by
@@ -1049,7 +1053,8 @@ impl SocketProvider {
         // would re-arm on each trickled byte and let the peer hold the event
         // forever). A setup that cannot switch to non-blocking is a denial.
         if stream.set_nonblocking(true).is_err() {
-            return (Verdict::Deny, Source::Timeout);
+            // WO-313: failure to configure the stream is a channel failure.
+            return (Verdict::Deny, Source::ChannelError);
         }
         let fd = stream.as_raw_fd();
         let mut stream = stream;
@@ -1059,13 +1064,16 @@ impl SocketProvider {
         let bytes = encode_request(req).into_bytes();
         let mut written = 0usize;
         while written < bytes.len() {
-            if !poll_ready(fd, libc::POLLOUT, deadline) {
-                return (Verdict::Deny, Source::Timeout);
+            // WO-313: keep readiness errors distinct from expiry during prompt writes.
+            if let Err(source) = poll_ready(fd, libc::POLLOUT, deadline) {
+                return (Verdict::Deny, source);
             }
             match stream.write(&bytes[written..]) {
+                // WO-313: a write that cannot make progress has failed the channel.
+                Ok(0) => return (Verdict::Deny, Source::ChannelError),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => return (Verdict::Deny, Source::Timeout),
+                Err(_) => return (Verdict::Deny, Source::ChannelError),
             }
         }
 
@@ -1074,45 +1082,54 @@ impl SocketProvider {
         let mut line = [0u8; VERDICT_LINE_MAX];
         let mut len = 0usize;
         loop {
-            if len > 0 && line[..len].contains(&b'\n') {
+            // WO-313: enforce the length limit even if the last byte is a newline.
+            if len >= VERDICT_LINE_MAX {
+                return (Verdict::Deny, Source::MalformedVerdict);
+            }
+            if len > 0 && line[len - 1] == b'\n' {
                 break;
             }
-            if len >= VERDICT_LINE_MAX {
-                return (Verdict::Deny, Source::Timeout); // verdict line too long
-            }
-            if !poll_ready(fd, libc::POLLIN, deadline) {
-                return (Verdict::Deny, Source::Timeout);
+            // WO-313: carry the readiness failure through to the receipt.
+            if let Err(source) = poll_ready(fd, libc::POLLIN, deadline) {
+                return (Verdict::Deny, source);
             }
             match stream.read(&mut line[len..len + 1]) {
-                Ok(0) => break, // peer closed mid-line
+                // WO-313: EOF before a newline leaves the reply incomplete.
+                Ok(0) => return (Verdict::Deny, Source::ChannelError),
                 Ok(n) => len += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => return (Verdict::Deny, Source::Timeout),
+                Err(_) => return (Verdict::Deny, Source::ChannelError),
             }
         }
         let text = String::from_utf8_lossy(&line[..len]);
         match Verdict::parse(&text) {
             Some(v) => (v, Source::Operator),
-            None => (Verdict::Deny, Source::Operator),
+            // WO-313: only a parsed reply represents an operator decision.
+            None => (Verdict::Deny, Source::MalformedVerdict),
         }
     }
 }
 
 /// WO-154@v1: poll `fd` for `events`, bounded by the absolute `deadline`.
-/// True only when the event becomes ready before then; false at the deadline, on
-/// a real poll error, or on shutdown. Each poll slice stays ≤ 1 s (so a signal is
+/// WO-313: report expiry separately from a failed or interrupted channel.
+/// Each poll slice stays ≤ 1 s (so a signal is
 /// noticed promptly) but the slices LOOP until the deadline — a slice expiring is
 /// not a deny, so an operator who answers at, say, 1.5 s of a 30 s window is
 /// still heard.
 // WO-154@v1: poll in bounded slices without extending the absolute deadline.
-fn poll_ready(fd: RawFd, events: libc::c_short, deadline: std::time::Instant) -> bool {
+// WO-313: carry the failure source to the caller on either I/O phase.
+fn poll_ready(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: std::time::Instant,
+) -> Result<(), Source> {
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return false;
+            return Err(Source::Timeout);
         }
         if crate::gate::shutdown_requested() || crate::gate::draining() {
-            return false;
+            return Err(Source::ChannelError);
         }
         let mut pfd = libc::pollfd {
             fd,
@@ -1128,10 +1145,15 @@ fn poll_ready(fd: RawFd, events: libc::c_short, deadline: std::time::Instant) ->
             if e.raw_os_error() == Some(libc::EINTR) {
                 continue; // re-derive the deadline and re-poll
             }
-            return false; // a real poll error
+            return Err(Source::ChannelError);
         }
         if pr > 0 && (pfd.revents & events) != 0 {
-            return true;
+            return Ok(());
+        }
+        // WO-313: stop on terminal poll events after giving readiness a chance
+        // to deliver any bytes buffered before a peer hangup.
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(Source::ChannelError);
         }
         // pr == 0: the slice expired without readiness — loop, don't deny.
     }
