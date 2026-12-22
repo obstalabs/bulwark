@@ -623,10 +623,15 @@ fn the_supervised_tree_is_reaped_if_the_gate_is_killed() {
     let fs = common::TestFs::new("wo155");
     let protected = fs.path("secret");
     let leak = fs.path("leak.txt");
+    // WO-233@v2: require a running descendant that survives the agent's parent-death signal.
+    let descendant = fs.path("descendant.pid");
     fs::write(&protected, "SECRET-LINE\n").unwrap();
 
+    // WO-233@v2: publish the detached descendant's PID from inside the running tree.
     let inner = format!(
-        "sleep 3; cat {} > {} 2>&1; echo done",
+        "setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' sh {} & \
+         sleep 3; cat {} > {} 2>&1; echo done",
+        descendant.display(),
         protected.display(),
         leak.display()
     );
@@ -650,17 +655,38 @@ fn the_supervised_tree_is_reaped_if_the_gate_is_killed() {
     // WO-158@v1: remove the hard-killed run's scope on success and panic paths.
     let mut gate = common::HardKillScopeGuard::new(gate);
 
-    // Kill the gate after the agent is launched (1s), before its 3s read.
-    std::thread::sleep(Duration::from_secs(1));
-    unsafe {
-        let _ = libc::kill(gate.id() as i32, libc::SIGKILL);
-    }
-    let _ = gate.wait();
+    // WO-233@v2: a failed launch cannot satisfy the crash-reap assertion.
+    let pid = read_complete_pid(&descendant, Duration::from_secs(2));
+    // WO-233@v2: observe actual membership before killing the supervisor.
+    let scope = PathBuf::from(format!("/sys/fs/cgroup/bulwark.run-{}", gate.id()));
+    assert!(fs::read_to_string(scope.join("cgroup.procs"))
+        .unwrap()
+        .lines()
+        .any(|line| line == pid.to_string()));
+    // WO-233@v2: verify SIGKILL really closed the live gate's end of the pipe.
+    use std::os::unix::process::ExitStatusExt;
+    gate.kill().expect("kill running gate");
+    assert_eq!(
+        gate.wait().expect("wait for killed gate").signal(),
+        Some(libc::SIGKILL)
+    );
 
     // The tree must be dead well before the read; the leak marker never appears.
-    // Wait past the agent's would-be read (3s) so a surviving agent has time to
-    // commit its read before we assert it never happened.
-    std::thread::sleep(Duration::from_millis(2500));
+    // WO-233@v2: EOF must reap every member, including the detached descendant.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(scope.join("cgroup.events"))
+        .expect("read crashed gate's cgroup events")
+        .lines()
+        .all(|line| line != "populated 0")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the dead gate's cgroup stayed populated"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // WO-233@v2: keep the leak check past the original would-be read time.
+    std::thread::sleep(Duration::from_secs(3));
     assert!(
         !leak.exists(),
         "the supervised tree must not outlive the gate"
@@ -787,7 +813,8 @@ fn field_num(s: &str, key: &str) -> u64 {
 /// never signaled. Recorded BEFORE the supervisor is killed (after that the
 /// watcher is reparented to pid 1 and no longer enumerates this way).
 // WO-155@v1: discover only the crash watcher owned by this supervisor.
-#[cfg(feature = "fault-injection")]
+// WO-233@v2: locate the watcher in the default-build signal regressions too.
+#[cfg(any(feature = "fault-injection", target_os = "linux"))]
 fn watcher_pids_of(supervisor_pid: i32) -> Vec<i32> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -811,7 +838,8 @@ fn watcher_pids_of(supervisor_pid: i32) -> Vec<i32> {
 
 /// Read one whitespace-split field value from `/proc/<pid>/status`.
 // WO-155@v1: identify a watcher by its original supervisor parent.
-#[cfg(feature = "fault-injection")]
+// WO-233@v2: allow watcher discovery without fault injection.
+#[cfg(any(feature = "fault-injection", target_os = "linux"))]
 fn proc_field(pid: i32, field: &str) -> Option<String> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status.lines().find(|l| l.starts_with(field))?;
@@ -821,7 +849,8 @@ fn proc_field(pid: i32, field: &str) -> Option<String> {
 
 /// The process name from `/proc/<pid>/comm`.
 // WO-155@v1: distinguish the crash watcher from unrelated child processes.
-#[cfg(feature = "fault-injection")]
+// WO-233@v2: identify the default-build watcher by its process name too.
+#[cfg(any(feature = "fault-injection", target_os = "linux"))]
 fn proc_comm(pid: i32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()
@@ -2343,14 +2372,18 @@ fn uncooperative_child_is_escalated_after_the_shutdown_grace() {
     let protected = fs.path("secret");
     let leak = fs.path("leak.txt");
     let gcpid = fs.path("gc.pid");
+    // WO-233@v2: record delivery while the child continues to run.
+    let term = fs.path("term");
     fs::write(&protected, "SECRET-LINE\n").unwrap();
 
-    // Direct child ignores SIGTERM and sleeps forever; a double-forked grandchild
+    // WO-233@v2: record SIGTERM without exiting, so only the escalation ends the run.
+    // Direct child traps SIGTERM and loops forever; a double-forked grandchild
     // (sleeping too, in the same cgroup) outlives it regardless of the nudged
     // SIGTERM — only the grace escalation (a cgroup reap) can end the run.
     let inner = format!(
-        "trap '' TERM; setsid sh -c '( sh -c \"sleep 1000\" </dev/null >/dev/null 2>&1 & echo $! > {pid} )' \
-         </dev/null >/dev/null 2>&1 & while [ ! -f {pid} ]; do sleep 0.1; done; sleep 1000",
+        "trap 'echo SIGTERM > {term}' TERM; setsid sh -c '( sh -c \"sleep 1000\" </dev/null >/dev/null 2>&1 & echo $! > {pid} )' \
+         </dev/null >/dev/null 2>&1 & while :; do sleep 0.1; done",
+        term = term.display(),
         pid = gcpid.display(),
     );
     let mut gate = Command::new(bin())
@@ -2379,9 +2412,9 @@ fn uncooperative_child_is_escalated_after_the_shutdown_grace() {
     let pid = read_complete_pid(&gcpid, Duration::from_secs(5));
     std::thread::sleep(Duration::from_millis(300));
 
-    unsafe {
-        let _ = libc::kill(gate.id() as i32, libc::SIGTERM);
-    }
+    // WO-233@v2: measure escalation from the actual shutdown request.
+    let shutdown_at = Instant::now();
+    assert_eq!(unsafe { libc::kill(gate.id() as i32, libc::SIGTERM) }, 0);
 
     // The gate exits within SHUTDOWN_GRACE + SIGTERM_TO_KILL + 4 s, having
     // escalated to a cgroup reap rather than waiting forever for the sleeping
@@ -2403,6 +2436,10 @@ fn uncooperative_child_is_escalated_after_the_shutdown_grace() {
         "the gate must exit 130 on SIGTERM: {st}"
     );
 
+    // WO-233@v2: require both grace intervals and evidence of forwarded SIGTERM.
+    assert!(shutdown_at.elapsed() >= Duration::from_secs(4));
+    assert_eq!(fs::read_to_string(&term).unwrap(), "SIGTERM\n");
+
     // Both the direct child's tree and the double-forked grandchild are dead.
     assert!(
         !Path::new(&format!("/proc/{pid}")).exists(),
@@ -2415,9 +2452,61 @@ fn uncooperative_child_is_escalated_after_the_shutdown_grace() {
 /// and exits) must observe the forwarded SIGTERM and exit BEFORE the reap
 /// escalates to SIGKILL — the marker proves the child got SIGTERM, not SIGKILL.
 // WO-155@v1: give cooperative children a bounded graceful exit before reaping.
+// WO-233@v2: keep direct SIGTERM as a control for the group and watcher cases.
 #[test]
 #[ignore = "requires Linux + root"]
 fn a_sigterm_cooperative_child_exits_before_the_reap_escalation() {
+    cooperative_child_observes_sigterm(Some(libc::SIGTERM));
+}
+
+// WO-233@v2: terminal interrupts to the supervisor group must preserve the grace.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux + root"]
+fn supervisor_group_sigint_preserves_the_sigterm_grace() {
+    cooperative_child_observes_sigterm(Some(libc::SIGINT));
+}
+
+// WO-233@v2: terminal hangups also reach the supervisor's entire process group.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux + root"]
+fn supervisor_group_sighup_preserves_the_sigterm_grace() {
+    cooperative_child_observes_sigterm(Some(libc::SIGHUP));
+}
+
+// WO-233@v2: a hangup of the watcher with a live writer must leave the child running.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux + root"]
+fn watcher_sighup_leaves_the_tree_running() {
+    cooperative_child_observes_sigterm(None);
+}
+
+// WO-233@v2: wait for the watcher to enter read so the signal exercises the live pipe.
+#[cfg(target_os = "linux")]
+fn watcher_waiting_for_supervisor(supervisor: i32) -> i32 {
+    // WO-233@v2: bound startup if the watcher or its pipe never becomes observable.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // WO-233@v2: compare against the architecture's read syscall number.
+    let read_number = libc::SYS_read.to_string();
+    loop {
+        // WO-233@v2: scope the observation to this test's own watcher.
+        for pid in watcher_pids_of(supervisor) {
+            // WO-233@v2: the first syscall field identifies the blocked operation.
+            if fs::read_to_string(format!("/proc/{pid}/syscall"))
+                .is_ok_and(|call| call.split_whitespace().next() == Some(read_number.as_str()))
+            {
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "watcher never blocked in read");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// WO-233@v2: share the child-side SIGTERM and cleanup checks for every signal route.
+fn cooperative_child_observes_sigterm(signal: Option<i32>) {
     // WO-149@v1: give this test its own integrity state, never the host default.
     let state = isolated_state("a_sigterm_cooperative_child_exits_before_the_reap_escalation");
     let fs = common::TestFs::new("wo155coop");
@@ -2436,7 +2525,11 @@ fn a_sigterm_cooperative_child_exits_before_the_reap_escalation() {
         marker = marker.display(),
         pid = gcpid.display(),
     );
-    let mut gate = Command::new(bin())
+    // WO-233@v2: isolate the gate's group from the test harness without a PTY.
+    use std::os::unix::process::CommandExt;
+    // WO-233@v2: keep the group leader under cleanup ownership on every failure path.
+    let gate = Command::new(bin())
+        .process_group(0)
         .args([
             "run",
             "--allow-user-writable-engine",
@@ -2453,6 +2546,8 @@ fn a_sigterm_cooperative_child_exits_before_the_reap_escalation() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn gate");
+    // WO-233@v2: reap the tree even if a signal or assertion fails.
+    let mut gate = common::HardKillScopeGuard::new(gate);
 
     assert!(
         wait_for_path(&gcpid, Duration::from_secs(5)),
@@ -2462,9 +2557,37 @@ fn a_sigterm_cooperative_child_exits_before_the_reap_escalation() {
     let pid = read_complete_pid(&gcpid, Duration::from_secs(5));
     std::thread::sleep(Duration::from_millis(300));
 
-    unsafe {
-        let _ = libc::kill(gate.id() as i32, libc::SIGTERM);
+    // WO-233@v2: target the gate's group only for the terminal signal cases.
+    let supervisor = gate.id() as i32;
+    // WO-233@v2: ensure group and watcher signals arrive while the watcher is waiting.
+    #[cfg(target_os = "linux")]
+    if signal != Some(libc::SIGTERM) {
+        // WO-233@v2: pin the watcher PID before issuing any signal.
+        let watcher = watcher_waiting_for_supervisor(supervisor);
+        if signal.is_none() {
+            // WO-233@v2: exercise a hangup while the supervisor still owns the writer.
+            assert_eq!(unsafe { libc::kill(watcher, libc::SIGHUP) }, 0);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(
+                gate.try_wait().unwrap().is_none(),
+                "watcher hangup ended the run"
+            );
+            assert_eq!(watcher_waiting_for_supervisor(supervisor), watcher);
+            assert!(!marker.exists(), "watcher hangup triggered shutdown");
+        }
     }
+    // WO-233@v2: verify signal delivery, then measure the graceful interval independently.
+    let shutdown_at = Instant::now();
+    // WO-233@v2: send direct SIGTERM for the control and after the watcher-only check.
+    let target = if matches!(signal, Some(libc::SIGINT | libc::SIGHUP)) {
+        -supervisor
+    } else {
+        supervisor
+    };
+    assert_eq!(
+        unsafe { libc::kill(target, signal.unwrap_or(libc::SIGTERM)) },
+        0
+    );
 
     // The gate exits 130 within SHUTDOWN_GRACE + SIGTERM_TO_KILL + 4 s.
     let exit_deadline = Instant::now() + Duration::from_secs(8);
@@ -2490,6 +2613,9 @@ fn a_sigterm_cooperative_child_exits_before_the_reap_escalation() {
         std::fs::metadata(&marker).is_ok(),
         "the SIGTERM-cooperative child must exit on SIGTERM before any reap"
     );
+    // WO-233@v2: capture the TERM trap's output and prove the pre-forwarding grace elapsed.
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "gone\n");
+    assert!(shutdown_at.elapsed() >= Duration::from_secs(2));
 
     // The double-forked grandchild is reaped by the cgroup.
     assert!(

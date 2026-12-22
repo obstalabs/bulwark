@@ -2111,29 +2111,67 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
         return Err(anyhow!(std::io::Error::last_os_error())).context("pipe for gate watcher");
     }
     let (read_end, write_end) = (fds[0], fds[1]);
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        unsafe {
-            libc::close(read_end);
-            libc::close(write_end);
-            libc::close(kill_fd);
-            libc::close(freeze_fd);
-            libc::close(procs_fd);
-            libc::close(events_fd);
+
+    // WO-233@v2: prevent delivery in the child until it can ignore these signals.
+    let shutdown_signals = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+    // WO-233@v2: build the mask inherited by the watcher during fork.
+    let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // WO-233@v2: save the calling thread's exact mask for both fork branches.
+    let mut original_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // WO-233@v2: prepare SIG_IGN before entering the raw-libc child branch.
+    let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+    ignore.sa_sigaction = libc::SIG_IGN;
+    // WO-233@v2: only the forking thread needs to block signals for inheritance.
+    let mask_error = unsafe {
+        libc::sigemptyset(&mut ignore.sa_mask);
+        libc::sigemptyset(&mut blocked);
+        for sig in shutdown_signals {
+            libc::sigaddset(&mut blocked, sig);
         }
-        return Err(anyhow!(std::io::Error::last_os_error())).context("fork gate watcher");
-    }
-    if pid == 0 {
+        libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut original_mask)
+    };
+    // WO-233@v2: refuse an unprotected fork and capture fork errno before restoring the mask.
+    let fork_result = if mask_error == 0 {
+        // WO-233@v2: distinguish the child from the supervisor while the mask is in effect.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            Err(std::io::Error::last_os_error()).context("fork gate watcher")
+        } else {
+            Ok(pid)
+        }
+    } else {
+        Err(std::io::Error::from_raw_os_error(mask_error)).context("block gate watcher signals")
+    };
+    // WO-233@v2: only the watcher detaches and changes signal dispositions.
+    if matches!(fork_result, Ok(0)) {
         // Watcher child: raw libc only (no allocation, no panics after fork).
-        // Block until the supervisor is gone (graceful byte) or dies (EOF).
         unsafe {
+            // WO-233@v2: leave the gate's session and discard pending shutdown signals.
+            libc::setsid();
+            // WO-233@v2: keep the signals blocked if any disposition cannot be installed.
+            let mut can_restore_mask = true;
+            for sig in shutdown_signals {
+                if libc::sigaction(sig, &ignore, std::ptr::null_mut()) != 0 {
+                    can_restore_mask = false;
+                }
+            }
+            if can_restore_mask {
+                libc::sigprocmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut());
+            }
             libc::close(write_end);
             let mut byte = [0u8; 1];
             // 0 (EOF) = the supervisor DIED -> reap the scope. 1 = a graceful-
             // exit byte the WatcherGuard wrote -> the scope is already reaped and
             // removed; release without reaping (reaping a removed scope's stale
             // fds would only fail forever).
-            let n = libc::read(read_end, byte.as_mut_ptr() as *mut libc::c_void, 1);
+            // WO-233@v2: a signal interruption says nothing about the supervisor pipe.
+            let n = loop {
+                // WO-233@v2: retry only EINTR and preserve fail-safe reaping on other errors.
+                let count = libc::read(read_end, byte.as_mut_ptr() as *mut libc::c_void, 1);
+                if count != -1 || *libc::__errno_location() != libc::EINTR {
+                    break count;
+                }
+            };
             if n != 1 {
                 watcher_reap(
                     kill_fd,
@@ -2151,6 +2189,12 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
             libc::_exit(0);
         }
     }
+    // WO-233@v2: restore the supervisor mask even if fork failed, before any agent spawn.
+    let restore_error = if mask_error == 0 {
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &original_mask, std::ptr::null_mut()) }
+    } else {
+        0
+    };
     // Supervisor: keep only the write end; the child owns the reaping fds.
     unsafe {
         libc::close(read_end);
@@ -2159,7 +2203,14 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
         libc::close(procs_fd);
         libc::close(events_fd);
     }
-    Ok(Some(WatcherGuard(write_end)))
+    // WO-233@v2: close the writer on setup failure and refuse to spawn an agent with a changed mask.
+    let guard = WatcherGuard(write_end);
+    fork_result?;
+    if restore_error != 0 {
+        return Err(std::io::Error::from_raw_os_error(restore_error))
+            .context("restore gate signal mask");
+    }
+    Ok(Some(guard))
 }
 
 /// Open a cgroup trigger file for writing (best-effort: -1 when absent).
