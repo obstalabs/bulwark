@@ -257,7 +257,36 @@ trust boundary. `memfd` (the default) runs the gate from memory; `shm`, `scp` an
 `dist` place it at a user-writable path; `never` uses an existing remote binary —
 which is user-writable until you install it.
 
-<!-- WO-272@v1: the SSH invocation omits `--receipts`. -->
+<!-- WO-272@v1: SSH originally omitted `--receipts`. WO-317 adds persistent remote decision receipts. -->
+When running with consent, `bulwark ssh` writes file decisions to a root-owned
+JSONL file on the remote host at `/var/lib/bulwark/ssh/<run_id>.jsonl`. The
+client prints that path before the session and again at exit. The file stays on
+the remote host after session cleanup or client disconnect. Each decision
+includes the remote host's nodename and the run ID. Prompts and operator
+replies do not create file-decision records.
+
+<!-- WO-317: describe bounded delivery and who reports incomplete evidence. -->
+Receipt delivery uses bounded queues so slow storage cannot delay a permission
+decision or hold shutdown. The closing summary carries the host, run ID, and
+delivery counts. If a record was dropped, or the file did not finish within the
+drain bound, the remote engine prints one line as it exits, over the SSH session
+that ran the agent:
+
+```text
+[bulwark] remote record is incomplete: submitted=N written=N dropped=N summary=missing path=/var/lib/bulwark/ssh/<run_id>.jsonl
+```
+
+`summary` is `written` when the closing summary reached the file and `missing`
+when it did not. A complete record adds no line.
+
+<!-- WO-317: the client observes how the session ended, never the file's contents. -->
+The client does not read the file back and never states that it is complete. If
+the remote side did not end normally (a signal, a lost link, `ssh` exit 255, or
+a stop by the operator), the engine's line may not arrive, so the client adds
+`[bulwark] remote record may be incomplete: <path>`. The absence of either line
+is not proof of completeness: the engine's line is best-effort terminal output.
+Check the file's closing summary on the remote host when it matters.
+
 <!-- WO-272: tell development-lane users where the waiver warning appears. -->
 <!-- WO-315: keep the waiver description independent of local receipt logging. -->
 Root must not execute a user-writable engine, so those development lanes run only
