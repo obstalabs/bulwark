@@ -203,6 +203,9 @@ sudo <installed> doctor
 sudo <installed> doctor --format json
 ```
 
+`<installed>` is a root-owned copy of the CLI, so these are `bulwark doctor` and
+`bulwark doctor --format json`; the runs and `bulwark audit` below use the same copy.
+
 `doctor` fails when the OS, root privilege, ES edge path, executable bit, or ES
 entitlement is missing. Full Disk Access is reported as an advisory because macOS
 only proves it when `es_new_client` starts.
