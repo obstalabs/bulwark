@@ -3578,16 +3578,19 @@ fn launch_policy_source(
 }
 
 // WO-325: choose the audit default without touching the state directory for explicit paths or unaudited launches.
+// WO-325: take the effective uid so tests exercise the same platform decision as the CLI.
 fn launch_default_receipts(
     audit: bool,
     explicit: Option<&Path>,
-    linux_root: bool,
+    // WO-325: distinguish root and non-root launches without querying the process in tests.
+    euid: libc::uid_t,
     state_receipts: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     if !audit || explicit.is_some() {
         return Ok(None);
     }
-    if linux_root {
+    // WO-325: macOS root launches need the trusted state directory just as Linux root launches do.
+    if euid == 0 && cfg!(any(target_os = "linux", target_os = "macos")) {
         return state_receipts().map(Some);
     }
     Ok(Some(PathBuf::from("bulwark-audit.jsonl")))
@@ -3630,11 +3633,12 @@ fn cmd_launch(
     let policy_source = launch_policy_source(agent, policy_path)?;
     let snapshot = snapshot_policy(&policy_source)?;
     let plan = resolve_launch_plan(agent, &snapshot.policy)?;
-    // WO-325: root Linux launches use the trusted watch directory independently of the working directory.
+    // WO-325: root Linux and macOS launches use the trusted watch directory independently of the working directory.
     let default_receipts = launch_default_receipts(
         plan.audit,
         receipts,
-        cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0,
+        // WO-325: select the default using the same effective uid as the privileged receipts check.
+        unsafe { libc::geteuid() },
         || default_state_receipts("launch"),
     )?;
     // WO-325: tell operators where to find this launch's automatically selected receipts.
@@ -6008,27 +6012,35 @@ mod tests {
 
     // WO-325: exercise receipt precedence, fallback, and privileged selection without root or state writes.
     #[test]
-    fn launch_receipts_default_depends_on_audit_and_linux_root() {
-        // WO-325: detect any state directory access for cases that bypass the Linux root default.
+    fn launch_receipts_default_depends_on_audit_and_effective_uid() {
+        // WO-325: detect any state directory access when the privileged default should be bypassed.
         let unexpected = || panic!("the state receipts directory must not be used");
+        // WO-325: unaudited and explicit root launches still bypass automatic state setup.
         assert_eq!(
-            launch_default_receipts(false, None, true, unexpected).unwrap(),
+            launch_default_receipts(false, None, 0, unexpected).unwrap(),
             None
         );
         assert_eq!(
-            launch_default_receipts(true, Some(Path::new("explicit.jsonl")), true, unexpected)
+            launch_default_receipts(true, Some(Path::new("explicit.jsonl")), 0, unexpected)
                 .unwrap(),
             None
         );
+        // WO-325: an unprivileged launch keeps the relative path on every platform.
         assert_eq!(
-            launch_default_receipts(true, None, false, unexpected).unwrap(),
+            launch_default_receipts(true, None, 1000, unexpected).unwrap(),
             Some(PathBuf::from("bulwark-audit.jsonl"))
         );
-        // WO-325: stand in for the directory setup to verify the root branch returns its path.
-        let state_file = Path::new("/var/lib/bulwark/watch/launch-123-456.jsonl");
+    }
+
+    // WO-325: run the privileged decision on both supported gate platforms without root access.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn audited_root_launch_defaults_to_the_state_receipts_path() {
+        // WO-325: stand in for directory setup using the platform's real state directory.
+        let state_file = Path::new(WATCH_RECEIPTS_DIR).join("launch-123-456.jsonl");
         assert_eq!(
-            launch_default_receipts(true, None, true, || Ok(state_file.to_path_buf())).unwrap(),
-            Some(state_file.to_path_buf())
+            launch_default_receipts(true, None, 0, || Ok(state_file.clone())).unwrap(),
+            Some(state_file)
         );
     }
 

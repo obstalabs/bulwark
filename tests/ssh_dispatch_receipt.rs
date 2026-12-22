@@ -141,6 +141,17 @@ fn root_ssh_dispatch_receipt_ignores_user_owned_home() {
     std::os::unix::fs::chown(&home, Some(65534), Some(65534)).unwrap();
     assert_eq!(fs::metadata(&home).unwrap().uid(), 65534);
 
+    // WO-325: snapshot the shared state directory before dispatch creates a receipt.
+    let dir = PathBuf::from("/var/lib/bulwark/watch");
+    // WO-325: an absent directory means there are no preexisting receipts to exclude.
+    let before = match fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {} before dispatch: {error}", dir.display()),
+    };
+
     // WO-315: record the child's PID to locate its receipt among other root runs.
     let child = scratch
         .dispatch()
@@ -163,12 +174,13 @@ fn root_ssh_dispatch_receipt_ignores_user_owned_home() {
     );
 
     // WO-315: check the expected Linux system state directory and its ownership.
-    let dir = PathBuf::from("/var/lib/bulwark/watch");
     assert_eq!(fs::symlink_metadata(&dir).unwrap().uid(), 0);
     // WO-315: look for this dispatch's receipt with the SSH-specific prefix.
+    // WO-325: exclude preexisting files even if they match this child's recycled PID.
     let receipts: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| !before.contains(path))
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
