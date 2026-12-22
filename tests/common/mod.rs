@@ -255,6 +255,101 @@ impl Drop for HardKillScopeGuard {
     }
 }
 
+/// WO-311: the production-lane engine for the remote suites — a root-owned,
+/// non-writable copy of the test-built binary, installed where the remote
+/// login PATH and sudo secure_path resolve `bulwark` (`/usr/local/bin`). With
+/// `--deploy never` the gate then runs exactly the binary under test (a fresh
+/// copy per dispatch, never a stale installed release) and passes the
+/// root-launch ownership guard WITHOUT the `--allow-user-writable-engine`
+/// waiver. `nullbot@localhost` shares this host, so the install is a local
+/// filesystem operation performed by the root test process.
+// Not every suite that includes `common` uses this fixture.
+#[allow(dead_code)]
+pub struct RootEngine {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+// WO-311: install the root-owned engine copy and remove only that copy on drop.
+#[allow(dead_code)]
+impl RootEngine {
+    pub fn install() -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(
+            unsafe { libc::geteuid() },
+            0,
+            "RootEngine::install requires root (run the suite as root or under plain sudo)"
+        );
+        let path = PathBuf::from("/usr/local/bin/bulwark");
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "{} already exists; the remote suites need a clean `bulwark` on the \
+             remote PATH — remove the stale install first (never clobber it)",
+            path.display()
+        );
+        // The destination dir must exist and be root-owned; create it if absent.
+        let bin_dir = Path::new("/usr/local/bin");
+        if !bin_dir.exists() {
+            fs::create_dir_all(bin_dir).expect("create /usr/local/bin");
+            std::os::unix::fs::chown(bin_dir, Some(0), Some(0)).expect("chown /usr/local/bin");
+            fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod /usr/local/bin");
+        }
+        // Verify the ancestor chain the way the engine guard does: every
+        // component root-owned and not group/other-writable, or a non-root uid
+        // could swap the engine out from under the next root launch.
+        for ancestor in ["/usr/local/bin", "/usr/local", "/usr", "/"] {
+            let meta = fs::metadata(ancestor).unwrap_or_else(|e| panic!("stat {ancestor}: {e}"));
+            assert_eq!(
+                meta.uid(),
+                0,
+                "{ancestor} must be root-owned for a production-lane engine"
+            );
+            assert_eq!(
+                meta.mode() & 0o022,
+                0,
+                "{ancestor} must not be group/other-writable for a production-lane engine"
+            );
+        }
+        fs::copy(env!("CARGO_BIN_EXE_bulwark"), &path)
+            .expect("copy the test-built engine to /usr/local/bin/bulwark");
+        std::os::unix::fs::chown(&path, Some(0), Some(0)).expect("chown engine root:root");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod engine 0755");
+        let meta = fs::metadata(&path).expect("stat installed engine");
+        assert_eq!(meta.uid(), 0, "installed engine must be root-owned");
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o755,
+            "installed engine must be mode 0755"
+        );
+        RootEngine {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+// WO-311: remove only the copy this fixture installed; if it was replaced
+// mid-test, leave the replacement alone and say so.
+#[allow(dead_code)]
+impl Drop for RootEngine {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(&self.path) {
+            Ok(meta) if meta.dev() == self.dev && meta.ino() == self.ino => {
+                let _ = fs::remove_file(&self.path);
+            }
+            Ok(_) => eprintln!(
+                "[bulwark] {} was replaced during the test; not removing it",
+                self.path.display()
+            ),
+            Err(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
