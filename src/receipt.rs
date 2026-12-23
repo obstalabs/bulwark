@@ -1094,7 +1094,6 @@ fn stderr_writer_loop(rx: mpsc::Receiver<String>, counters: Arc<SinkCounters>) {
 mod tests {
     use super::*;
 
-    // WO-3@v1: key the Linux permission gate to stable inode identity.
     // WO-317: pin remote identity escaping and the per-decision wire shape.
     #[test]
     fn ssh_decision_serializes_host_and_run_id() {
@@ -1131,6 +1130,7 @@ mod tests {
         assert!(record.get("kind").is_none());
     }
 
+    // WO-3@v1: key the Linux permission gate to stable inode identity.
     #[test]
     fn json_line_has_expected_fields() {
         let r = Receipt {

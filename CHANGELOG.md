@@ -23,7 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - <!-- WO-314@v1: record the kernel-accepted response and the new receipt markers. --> Linux permission receipts report the response the kernel accepted, identify failed responses, and flag truncated ancestry, lossy paths and unlinked paths.
 - Consent socket denial receipts distinguish channel errors and malformed verdicts from expired deadlines.
-- <!-- WO-316: record the timestamp failure format and source reference. --> A receipt written by the engine records a failed clock read as `ts_ms: null` with `clock_error: true`, and the receipt reference lists each platform's source values.
+- <!-- WO-316: record the timestamp failure format and source reference. --> <!-- WO-3@v1: the receipt field test keeps its original citation. --> A receipt written by the engine records a failed clock read as `ts_ms: null` with `clock_error: true`, and the receipt reference lists each platform's source values.
 - <!-- WO-295: record that required Rust checks and release builds use a fixed compiler. --> CI and release builds use a pinned Rust toolchain.
 - <!-- WO-291@v3: record the internal compiler ahead of its launch integration. --> <!-- WO-292@v1: record the internal install path ahead of the CLI flag. --> <!-- WO-302@v1: record the loader-variable refusal on the internal floor path. --> Internal groundwork for a macOS hardened mode (a read floor installed before the agent runs, refusing `DYLD_` loader variables); it cannot be used from the command line yet.
 - <!-- WO-296: record the single command for running both macOS release seals. --> macOS release tooling writes both hardware-check commands to one script.
