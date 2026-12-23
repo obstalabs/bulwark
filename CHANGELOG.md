@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+<!-- WO-291@v4: the read-floor compiler's comments name its current revision; no change for users. -->
+
 ## [0.13.0] - 2026-12-23
 
 ### Fixed
