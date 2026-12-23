@@ -38,6 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-232@v2: isolate remote consent FIFOs from the resolved worker. --> A direct remote gate refuses consent lanes the agent could open: FIFOs with group or other permission bits are rejected, and a distinct non-root worker is required unless `--allow-root` explicitly gives up that isolation.
 - <!-- WO-284: record that macOS runs authenticate the gate before spawning it. --> On macOS, `bulwark run` and `bulwark launch` verify the Endpoint Security gate's signature before starting it, including with `--allow-user-writable-engine`. A gate signed by another team is refused; the check adds about 150 ms to each start.
 - <!-- WO-304@v1: record the reviewed supply-chain exception and why bulwark is not affected. --> The supply-chain check carries one documented exception, RUSTSEC-2026-0620: it affects a curve25519-dalek backend that bulwark's pinned stable toolchain never compiles.
+- <!-- WO-329: record the test-only dependency update. --> The test suite uses serde_json 1.0.157, which fixes RUSTSEC-2026-0649, 0650 and 0659. No released binary contains it.
 
 ### Documentation
 - <!-- WO-321: record the reconciled read-boundary statements. --> Boundary statements are corrected against the code: delegation, directory coverage per platform, how tree membership is decided, the macOS fail-closed exception, how `--hardened` relates to the gate, and which mode needs root.
