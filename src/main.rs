@@ -40,7 +40,7 @@ mod protect;
 mod receipt;
 // WO-9@v1: expose remote prompt and verdict lane handling.
 mod remote;
-// WO-291@v3: build and test the portable read-floor compiler ahead of its caller.
+// WO-291@v4: build and test the portable read-floor compiler ahead of its caller.
 #[allow(dead_code)]
 mod sandbox_floor;
 
