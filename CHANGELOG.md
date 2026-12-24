@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - <!-- WO-332@v1: secure the local streamed-gate download. --> `bulwark ssh` announces local gate downloads and verifies them in a fresh private directory without reusing a temporary cache.
+- <!-- WO-333@v1: wait for the main SSH result after clean prompt EOF. --> `bulwark ssh` now preserves the agent's exit status when remote cleanup delays the main SSH session after the prompt lane closes cleanly.
 
 <!-- WO-291@v4: the read-floor compiler's comments name its current revision; no change for users. -->
 
