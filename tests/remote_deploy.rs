@@ -1248,3 +1248,318 @@ fn auto_worker_uid_runs_as_anonymous_uid_no_orphan() {
         "auto-worker uid {uid} must have NO passwd entry (no account created/orphaned)"
     );
 }
+
+mod local_gate_download {
+    // WO-332@v1: cover gate download verification, isolation, and cleanup.
+    use super::{bin, scratch};
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const GATE: &str = "verified gate fixture";
+    const PLANTED: &str = "unverified legacy fixture";
+
+    // WO-332@v1: isolate each CLI invocation's temp and command paths.
+    struct Fixture(PathBuf);
+
+    // WO-332@v1: remove fixture files when each test scope ends.
+    impl Drop for Fixture {
+        // WO-332@v1: delimit cleanup to the fixture's own directory.
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    // WO-332@v1: exercise the download path with isolated inputs and controlled commands.
+    impl Fixture {
+        // WO-332@v1: keep the archive real while substituting network commands.
+        fn new() -> Self {
+            let fixture = Self(scratch("local-gate"));
+            let root = &fixture.0;
+            let stem = Self::stem();
+            fs::create_dir(root.join(&stem)).unwrap();
+            fs::write(root.join(&stem).join("bulwark"), GATE).unwrap();
+            assert!(Command::new("tar")
+                .current_dir(root)
+                .args(["czf", "asset.tar.gz", &stem])
+                .status()
+                .unwrap()
+                .success());
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(
+                fs::read(root.join("asset.tar.gz")).unwrap(),
+            );
+            fs::write(root.join("checksum"), format!("{digest:x}\n")).unwrap();
+            fixture.script(
+                "ssh",
+                r#"
+for arg do command=$arg; done
+case "$command" in
+    'uname -s -m') echo "Linux $FIXTURE_ARCH";;
+    *__memfd-probe*) /bin/cat >> "$FIXTURE/stream"; exit 1;;
+    *'sudo -n "$d/probe"'*) exit 0;;
+    "command -v bulwark"|*sha256sum*) exit 1;;
+    *) /bin/cat >> "$FIXTURE/stream";;
+esac
+"#,
+            );
+            fixture.script(
+                "curl",
+                r#"
+url=$2
+output=$4
+printf 'request %s\n' "$url" >&2
+printf '%s\n' "${output%/*}" >> "$FIXTURE/download-dirs"
+case "$DOWNLOAD_TEST" in
+    offline) exit 1;;
+    interrupt)
+        printf partial > "$output"
+        echo "download ready" >&2
+        exec /bin/cat "$FIXTURE/block";;
+esac
+case "$url" in
+    *.sha256) exec /bin/cp "$FIXTURE/checksum" "$output";;
+    *) exec /bin/cp "$FIXTURE/asset.tar.gz" "$output";;
+esac
+"#,
+            );
+            fixture
+        }
+
+        // WO-332@v1: force release resolution even when the local CLI is a static Linux build.
+        fn arch() -> &'static str {
+            if cfg!(target_arch = "x86_64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            }
+        }
+
+        // WO-332@v1: match the mocked remote architecture and the CLI version.
+        fn stem() -> String {
+            format!(
+                "bulwark-{}-{}-unknown-linux-musl",
+                env!("CARGO_PKG_VERSION"),
+                Self::arch()
+            )
+        }
+
+        // WO-332@v1: reproduce the legacy location only inside the fixture.
+        fn legacy(&self) -> PathBuf {
+            self.0
+                .join(Self::stem().replacen("bulwark-", "bulwark-deploy-stream-", 1))
+        }
+
+        // WO-332@v1: provide child-only command substitutions without editing process-wide PATH.
+        fn script(&self, name: &str, body: &str) {
+            let path = self.0.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // WO-332@v1: route the real auto ladder through the memfd probe and shm fallback.
+        fn command(&self) -> Command {
+            let mut command = Command::new(bin());
+            command
+                .args([
+                    "ssh",
+                    "fixture",
+                    "--hardened",
+                    "--allow",
+                    "/fixture/**",
+                    "--",
+                    "true",
+                ])
+                .env("TMPDIR", &self.0)
+                .env("FIXTURE", &self.0)
+                .env("FIXTURE_ARCH", Self::arch())
+                .env_remove("DOWNLOAD_TEST")
+                .env("PATH", format!("{}:/usr/bin:/bin", self.0.display()))
+                .env_remove("BULWARK_GATE_BINARY")
+                .env_remove("BULWARK_TEST_DIST_URL_BASE");
+            command
+        }
+
+        // WO-332@v1: check the two requests share one directory and leave no download behind.
+        fn assert_download_removed(&self) -> PathBuf {
+            let dirs = fs::read_to_string(self.0.join("download-dirs")).unwrap();
+            let paths: Vec<_> = dirs.lines().collect();
+            assert_eq!(paths.len(), 2, "one archive and one checksum request");
+            assert_eq!(paths[0], paths[1]);
+            assert_ne!(Path::new(paths[0]), self.legacy());
+            assert!(
+                !Path::new(paths[0]).exists(),
+                "download directory leaked: {}",
+                paths[0]
+            );
+            PathBuf::from(paths[0])
+        }
+    }
+
+    // WO-332@v1: reject legacy payloads regardless of their ownership, mode or symlink shape.
+    #[test]
+    fn local_gate_ignores_planted_legacy_paths() {
+        for mode in [0o700, 0o770, 0o777] {
+            let fixture = Fixture::new();
+            let legacy = fixture.legacy();
+            let planted = legacy.join(Fixture::stem()).join("bulwark");
+            fs::create_dir_all(planted.parent().unwrap()).unwrap();
+            fs::write(&planted, GATE).unwrap();
+            fs::write(&planted, PLANTED).unwrap();
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(fs::metadata(&legacy).unwrap().uid(), unsafe {
+                libc::geteuid()
+            });
+            let out = fixture.command().output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stream = fs::read_to_string(fixture.0.join("stream")).unwrap();
+            assert!(
+                !stream.contains(PLANTED),
+                "streamed an unverified gate from the legacy cache"
+            );
+            assert_eq!(stream, GATE.repeat(3));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr)
+                    .matches("BULWARK_GATE_BINARY")
+                    .count(),
+                1
+            );
+            assert_eq!(fs::read_to_string(planted).unwrap(), PLANTED);
+            fixture.assert_download_removed();
+        }
+
+        let fixture = Fixture::new();
+        let planted = fixture
+            .0
+            .join("other")
+            .join(Fixture::stem())
+            .join("bulwark");
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        fs::write(&planted, PLANTED).unwrap();
+        symlink(fixture.0.join("other"), fixture.legacy()).unwrap();
+        let out = fixture.command().output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("stream")).unwrap(),
+            GATE.repeat(3)
+        );
+        assert!(fs::symlink_metadata(fixture.legacy()).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(planted).unwrap(), PLANTED);
+        let first = fixture.assert_download_removed();
+        fs::remove_file(fixture.0.join("download-dirs")).unwrap();
+        let repeat = fixture.command().output().unwrap();
+        assert!(
+            repeat.status.success(),
+            "{}",
+            String::from_utf8_lossy(&repeat.stderr)
+        );
+        assert_ne!(first, fixture.assert_download_removed());
+    }
+
+    // WO-332@v1: check the asset notice and reject a bad checksum before streaming.
+    #[test]
+    fn local_gate_announces_once_and_refuses_wrong_checksum() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("checksum"), "incorrect\n").unwrap();
+        let out = fixture.command().output().unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let lines: Vec<_> = stderr.lines().collect();
+        let notices: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("BULWARK_GATE_BINARY"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{stderr}");
+        assert_eq!(lines[0], *notices[0]);
+        assert!(lines[0].contains(&Fixture::stem()), "{stderr}");
+        assert!(lines[0].contains("github.com") && lines[0].contains("--deploy never"));
+        assert!(
+            lines[1].starts_with("request https://github.com/"),
+            "{stderr}"
+        );
+        let dirs = fs::read_to_string(fixture.0.join("download-dirs")).unwrap();
+        let tarball =
+            Path::new(dirs.lines().next().unwrap()).join(format!("{}.tar.gz", Fixture::stem()));
+        assert!(
+            stderr.contains(&format!("checksum mismatch for {}", tarball.display())),
+            "{stderr}"
+        );
+        assert!(
+            !fixture.0.join("stream").exists(),
+            "a gate streamed after checksum failure"
+        );
+        fixture.assert_download_removed();
+    }
+
+    // WO-332@v1: verify an explicit gate works with every download attempt disabled.
+    #[test]
+    fn local_gate_override_works_offline_without_notice() {
+        let fixture = Fixture::new();
+        let gate = fixture.0.join("provided");
+        fs::write(&gate, GATE).unwrap();
+        let out = fixture
+            .command()
+            .env("DOWNLOAD_TEST", "offline")
+            .env("BULWARK_GATE_BINARY", gate)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("BULWARK_GATE_BINARY"));
+        assert!(!fixture.0.join("download-dirs").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("stream")).unwrap(),
+            GATE.repeat(3)
+        );
+    }
+
+    // WO-332@v1: interrupt the CLI only after curl records the private directory.
+    #[test]
+    fn local_gate_removes_private_directory_on_stop_signals() {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let fixture = Fixture::new();
+            assert!(Command::new("mkfifo")
+                .arg(fixture.0.join("block"))
+                .status()
+                .unwrap()
+                .success());
+            let mut child = fixture
+                .command()
+                .env("DOWNLOAD_TEST", "interrupt")
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stderr = BufReader::new(child.stderr.take().unwrap());
+            let mut log = String::new();
+            while !log.contains("download ready\n") {
+                assert_ne!(stderr.read_line(&mut log).unwrap(), 0, "{log}");
+            }
+            let dirs = fs::read_to_string(fixture.0.join("download-dirs")).unwrap();
+            let dir = Path::new(dirs.trim());
+            let meta = fs::symlink_metadata(dir).unwrap();
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(128 + signal), "{log}");
+            assert_eq!(meta.mode() & 0o777, 0o700);
+            assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+            assert!(
+                !dir.exists(),
+                "download directory leaked: {}",
+                dir.display()
+            );
+            assert!(!fixture.0.join("stream").exists());
+        }
+    }
+}

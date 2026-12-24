@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- <!-- WO-332@v1: secure the local streamed-gate download. --> `bulwark ssh` announces local gate downloads and verifies them in a fresh private directory without reusing a temporary cache.
+
 <!-- WO-291@v4: the read-floor compiler's comments name its current revision; no change for users. -->
 
 ## [0.13.0] - 2026-12-23

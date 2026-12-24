@@ -6,9 +6,16 @@
 
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
-use std::fs::File;
+// WO-332@v1: stage private files and hand verified descriptors to SSH.
+use std::fs::{self, File};
+use std::io::Seek;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+// WO-332@v1: manage local child processes and poll for stop signals.
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// The release version this binary was built from. The dist-fetch path pulls the
 /// matching release so local and remote never skew.
@@ -77,17 +84,43 @@ pub struct RemotePlatform {
     pub arch: String,
 }
 
-/// The resolved remote gate source and the shell fragments needed to execute it.
-#[derive(Debug, Clone)]
 // WO-86@v1: carry the selected delivery rung and its remote execution plan.
+// WO-332@v1: carry the verified gate file with the remote execution plan.
+/// The resolved remote gate source and the shell fragments needed to execute it.
+#[derive(Debug)]
 pub struct RemoteBulwark {
     source: DeploySource,
     plain_invocation: String,
     gate_invocation: String,
-    payload_path: Option<PathBuf>,
+    // WO-332@v1: retain the verified file across deploy rungs.
+    payload: Option<GatePayload>,
     prelude: Option<String>,
     cleanup_dir: Option<String>,
     run_dir_base: &'static str,
+}
+
+// WO-332@v1: distinguish caller-provided paths from a verified, unlinked download.
+#[derive(Debug)]
+enum GatePayload {
+    Local(PathBuf),
+    Downloaded(File),
+}
+
+// WO-332@v1: open the payload for each sequential SSH consumer.
+impl GatePayload {
+    // WO-332@v1: rewind the verified file for the next probe or launch.
+    fn open(&self) -> Result<File> {
+        match self {
+            Self::Local(path) => File::open(path)
+                .with_context(|| format!("open streamable gate payload {}", path.display())),
+            Self::Downloaded(file) => {
+                // WO-332@v1: Give SSH its own descriptor for the selected file.
+                let mut stream = file.try_clone().context("duplicate verified gate file")?;
+                stream.rewind().context("rewind verified gate file")?;
+                Ok(stream)
+            }
+        }
+    }
 }
 
 /// Which deploy rung was selected.
@@ -120,10 +153,10 @@ impl RemoteBulwark {
         &self.gate_invocation
     }
 
-    /// Local payload file streamed to the remote command's stdin, when needed.
     // WO-85@v1: identify the static gate payload streamed over SSH.
-    pub fn payload_path(&self) -> Option<&Path> {
-        self.payload_path.as_deref()
+    // WO-332@v1: hand SSH an open file so it never reopens a download path.
+    pub fn open_payload(&self) -> Result<Option<File>> {
+        self.payload.as_ref().map(GatePayload::open).transpose()
     }
 
     /// Shell prelude that consumes the streamed payload before invoking the gate.
@@ -245,13 +278,13 @@ fn ssh_capture(target: &str, remote_cmd: &str) -> Result<std::process::Output> {
 }
 
 // WO-90@v1: exercise the streamed payload while probing remote viability.
+// WO-332@v1: accept an already open payload for the streamed probe.
 fn ssh_capture_with_payload(
     target: &str,
     remote_cmd: &str,
-    payload_path: &Path,
+    // WO-332@v1: consume the probe descriptor opened by the caller.
+    payload: File,
 ) -> Result<std::process::Output> {
-    let payload = File::open(payload_path)
-        .with_context(|| format!("open streamable gate payload {}", payload_path.display()))?;
     Command::new("ssh")
         .args(SSH_OPTS)
         .arg(target)
@@ -352,10 +385,12 @@ fn memfd_probe_script(remote: &RemoteBulwark) -> String {
 }
 
 // WO-90@v1: select memfd only after its full remote path proves viable.
-fn memfd_supported(target: &str, payload_path: &Path, deploy_id: &str) -> Result<(), String> {
-    let remote = memfd_remote(payload_path.to_path_buf(), deploy_id);
+// WO-332@v1: probe with the same verified file the selected rung will stream.
+fn memfd_supported(target: &str, payload: &GatePayload, deploy_id: &str) -> Result<(), String> {
+    let remote = memfd_remote(None, deploy_id);
     let script = memfd_probe_script(&remote);
-    match ssh_capture_with_payload(target, &script, payload_path) {
+    // WO-332@v1: open or rewind the selected file before passing it to SSH.
+    match payload.open().and_then(|file| ssh_capture_with_payload(target, &script, file)) {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
             "memfd/fexecve sudo probe failed; requires noninteractive sudo, Linux memfd_create/fexecve, and an executable {REMOTE_SHM} loader/control dir: {}",
@@ -530,31 +565,160 @@ fn verify_sha256_file(tarball: &Path, sha_file: &Path) -> Result<()> {
     Ok(())
 }
 
-// WO-84@v1: fail artifact preparation when a local release command fails.
-fn run_local(cmd: &mut Command, label: &str) -> Result<()> {
-    let status = cmd.status().with_context(|| format!("run local {label}"))?;
-    if !status.success() {
-        return Err(anyhow!("local {label} exited {:?}", status.code()));
+// WO-332@v1: own only the directory created for this download.
+struct DownloadDir(PathBuf);
+
+// WO-332@v1: create and remove the private staging directory as one scoped resource.
+impl DownloadDir {
+    // WO-332@v1: use an exclusive mkdir with an unpredictable name and private mode.
+    fn create() -> Result<Self> {
+        let mut token = [0; 16];
+        getrandom::getrandom(&mut token)
+            .map_err(|error| anyhow!("cannot generate gate download directory name: {error}"))?;
+        // WO-332@v1: Use a fixed-length filesystem-safe suffix.
+        let suffix: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+        // WO-332@v1: Keep new names outside the legacy cache namespace.
+        let path = std::env::temp_dir().join(format!("bulwark-gate-{suffix}"));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .with_context(|| {
+                format!("create private gate download directory {}", path.display())
+            })?;
+        // WO-332@v1: own the path before restoring owner permissions masked by umask.
+        let dir = Self(path);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set permissions on {}", dir.0.display()))?;
+        Ok(dir)
     }
+
+    // WO-332@v1: report cleanup failures with the directory that needs attention.
+    fn close(mut self) -> Result<()> {
+        self.remove()?;
+        self.0.clear();
+        Ok(())
+    }
+
+    // WO-332@v1: use the same path-aware cleanup for success and failure.
+    fn remove(&self) -> Result<()> {
+        match fs::remove_dir_all(&self.0) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("remove gate download directory {}", self.0.display())),
+        }
+    }
+}
+
+// WO-332@v1: clean up partial downloads and errors during verification or unpacking.
+impl Drop for DownloadDir {
+    // WO-332@v1: surface any filesystem error that prevented cleanup.
+    fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
+        if let Err(error) = self.remove() {
+            eprintln!("[bulwark] {error:#}");
+        }
+    }
+}
+
+// WO-332@v1: scope the existing SSH stop handler to the lifetime of named download files.
+struct DownloadSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+// WO-332@v1: save the previous signal actions, including on partial installation.
+impl DownloadSignals {
+    // WO-332@v1: catch termination before creating the staging directory.
+    fn install() -> Result<Self> {
+        let mut signals = Self(Vec::new());
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // WO-332@v1: Save each old action before recording the replacement.
+            let mut previous = unsafe { std::mem::zeroed() };
+            crate::set_ssh_stop_handler(signal, &mut previous)
+                .context("install gate download stop handler")?;
+            signals.0.push((signal, previous));
+        }
+        Ok(signals)
+    }
+}
+
+// WO-332@v1: restore ordinary SSH setup signal behavior once named files are gone.
+impl Drop for DownloadSignals {
+    // WO-332@v1: restore all successfully replaced signal actions.
+    fn drop(&mut self) {
+        for (signal, action) in &self.0 {
+            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
+        }
+    }
+}
+
+// WO-332@v1: prevent retries or other deploy rungs after a stop during download.
+fn check_download_stop() -> Result<()> {
+    anyhow::ensure!(
+        crate::SSH_STOP_SIGNAL.load(Ordering::SeqCst) == 0,
+        "gate download interrupted"
+    );
     Ok(())
 }
 
+// WO-84@v1: fail artifact preparation when a local release command fails.
+// WO-332@v1: stop and reap the download or unpack command before removing its files.
+fn run_local(cmd: &mut Command, label: &str) -> Result<()> {
+    check_download_stop()?;
+    // WO-332@v1: include unpacker subprocesses in cancellation.
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("run local {label}"))?;
+    loop {
+        if let Err(error) = check_download_stop() {
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            child
+                .wait()
+                .with_context(|| format!("reap local {label}"))?;
+            return Err(error);
+        }
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("wait for local {label}"))?
+        {
+            anyhow::ensure!(status.success(), "local {label} exited {status}");
+            return check_download_stop();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // WO-84@v1: fetch and verify the matching static gate artifact locally.
-fn fetch_streamable_gate(version: &str, target: &str) -> Result<PathBuf> {
+// WO-332@v1: stage a single verified download in a fresh private directory.
+fn fetch_streamable_gate(version: &str, target: &str) -> Result<GatePayload> {
     let asset = format!("bulwark-{version}-{target}.tar.gz");
     let url = dist_url(version, &asset);
     let sha_url = format!("{url}.sha256");
-    let cache = std::env::temp_dir().join(format!("{DEPLOY_DIR_PREFIX}-stream-{version}-{target}"));
-    let tarball = cache.join(&asset);
-    let sha_file = cache.join(format!("{asset}.sha256"));
-    let unpacked = cache.join(asset.trim_end_matches(".tar.gz"));
-    let binary = unpacked.join("bulwark");
+    // WO-332@v1: derive the announced host from the same URL passed to curl.
+    let host = url
+        .split_once("://")
+        .map(|(_, address)| address)
+        .unwrap_or(&url)
+        .split('/')
+        .next()
+        .unwrap_or(&url);
+    // WO-332@v1: keep handlers installed until the staging directory has been removed.
+    let _signals = DownloadSignals::install()?;
+    check_download_stop()?;
+    // WO-332@v1: keep all intermediate files inside the private directory.
+    let dir = DownloadDir::create()?;
+    let tarball = dir.0.join(&asset);
+    let sha_file = dir.0.join(format!("{asset}.sha256"));
+    let binary = dir
+        .0
+        .join(asset.trim_end_matches(".tar.gz"))
+        .join("bulwark");
 
-    if binary.exists() {
-        return Ok(binary);
-    }
-
-    std::fs::create_dir_all(&cache).with_context(|| format!("create {}", cache.display()))?;
+    // WO-332@v1: tell the operator about the release contact before starting curl.
+    check_download_stop()?;
+    eprintln!("[bulwark] fetching static Linux gate {asset} from {host}; set BULWARK_GATE_BINARY or pass --deploy never to avoid this download");
     run_local(
         Command::new("curl")
             .args(["-fsSL", &url, "-o"])
@@ -573,20 +737,19 @@ fn fetch_streamable_gate(version: &str, target: &str) -> Result<PathBuf> {
             .arg("xzf")
             .arg(&tarball)
             .arg("-C")
-            .arg(&cache),
+            .arg(&dir.0),
         "untar streamable gate",
     )?;
-    if !binary.exists() {
-        return Err(anyhow!(
-            "dist asset {asset} did not contain expected binary {}",
-            binary.display()
-        ));
-    }
-    Ok(binary)
+    // WO-332@v1: let SSH stream the verified inode after all staging names are gone.
+    let file =
+        File::open(&binary).with_context(|| format!("open unpacked gate {}", binary.display()))?;
+    dir.close()?;
+    Ok(GatePayload::Downloaded(file))
 }
 
 // WO-84@v1: resolve a verified static gate payload for the remote platform.
-fn streamable_gate_path(platform: &RemotePlatform) -> Result<PathBuf> {
+// WO-332@v1: return either a local path or the open verified download.
+fn streamable_gate(platform: &RemotePlatform) -> Result<GatePayload> {
     if platform.os != "Linux" {
         return Err(anyhow!("memfd/shm deploy only supports Linux remotes"));
     }
@@ -594,7 +757,8 @@ fn streamable_gate_path(platform: &RemotePlatform) -> Result<PathBuf> {
 
     if let Some(path) = env_streamable_gate() {
         if path.exists() {
-            return Ok(path);
+            // WO-332@v1: defer opening the explicit override until streaming.
+            return Ok(GatePayload::Local(path));
         }
         return Err(anyhow!(
             "{STREAMABLE_GATE_ENV} points to missing file {}",
@@ -604,20 +768,27 @@ fn streamable_gate_path(platform: &RemotePlatform) -> Result<PathBuf> {
 
     for candidate in sibling_streamable_candidates(target) {
         if candidate.exists() {
-            return Ok(candidate);
+            // WO-332@v1: keep an installed sibling as a reusable local path.
+            return Ok(GatePayload::Local(candidate));
         }
     }
 
+    // WO-332@v1: reuse the running executable when it matches the remote.
     if current_exe_is_streamable_for(platform) {
-        return std::env::current_exe().context("locate current static bulwark executable");
+        return std::env::current_exe()
+            .map(GatePayload::Local)
+            .context("locate current static bulwark executable");
     }
 
-    fetch_streamable_gate(VERSION, target)
-        .with_context(|| format!("prepare local static gate payload for {target}"))
+    // WO-332@v1: catch a stop received just before restoring the original handlers.
+    let download = fetch_streamable_gate(VERSION, target);
+    check_download_stop()?;
+    download.with_context(|| format!("prepare local static gate payload for {target}"))
 }
 
 // WO-92@v1: stage a dependency-free loader that executes the gate from memfd.
-fn memfd_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
+// WO-332@v1: allow building the probe script without owning its payload.
+fn memfd_remote(payload: Option<GatePayload>, deploy_id: &str) -> RemoteBulwark {
     let remote_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_loader = format!("{remote_dir}/bulwark-loader");
     let prelude =
@@ -630,7 +801,8 @@ fn memfd_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
         source: DeploySource::Memfd,
         plain_invocation,
         gate_invocation,
-        payload_path: Some(payload_path),
+        // WO-332@v1: a probe plan can omit the payload.
+        payload,
         prelude: Some(prelude),
         cleanup_dir: Some(remote_dir),
         run_dir_base: REMOTE_SHM,
@@ -638,7 +810,8 @@ fn memfd_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
 }
 
 // WO-86@v1: stage the static gate on the shared-memory fallback rung.
-fn shm_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
+// WO-332@v1: retain the resolved gate across the shared-memory launch.
+fn shm_remote(payload: GatePayload, deploy_id: &str) -> RemoteBulwark {
     let remote_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_bin = format!("{remote_dir}/bulwark");
     let prelude = format!("mkdir -p {remote_dir}\ncat > {remote_bin}\nchmod 700 {remote_bin}");
@@ -646,7 +819,8 @@ fn shm_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
         source: DeploySource::Shm,
         plain_invocation: remote_bin.clone(),
         gate_invocation: format!("sudo -n {remote_bin}"),
-        payload_path: Some(payload_path),
+        // WO-332@v1: hold the payload until the shared-memory bootstrap reads it.
+        payload: Some(payload),
         prelude: Some(prelude),
         cleanup_dir: Some(remote_dir),
         run_dir_base: REMOTE_SHM,
@@ -654,12 +828,14 @@ fn shm_remote(payload_path: PathBuf, deploy_id: &str) -> RemoteBulwark {
 }
 
 // WO-87@v1: retain legacy deploy paths and their teardown directories.
+// WO-332@v1: keep path-based delivery independent of local download files.
 fn path_remote(source: DeploySource, path: String, cleanup_dir: Option<String>) -> RemoteBulwark {
     RemoteBulwark {
         source,
         plain_invocation: path.clone(),
         gate_invocation: format!("sudo {path}"),
-        payload_path: None,
+        // WO-332@v1: installed or copied gates need no stdin payload.
+        payload: None,
         prelude: None,
         cleanup_dir,
         run_dir_base: REMOTE_TMP,
@@ -669,6 +845,7 @@ fn path_remote(source: DeploySource, path: String, cleanup_dir: Option<String>) 
 /// Resolve a runnable remote `bulwark`, honoring the deploy mode. Returns the
 /// shell plan the launcher should invoke.
 // WO-86@v1: walk the delivery ladder from the most ephemeral viable rung.
+// WO-332@v1: resolve the local streamed payload once for both auto rungs.
 pub fn resolve_remote_bulwark(
     target: &str,
     mode: DeployMode,
@@ -692,14 +869,16 @@ pub fn resolve_remote_bulwark(
 
     match mode {
         DeployMode::Memfd => {
-            let payload = streamable_gate_path(&platform)?;
+            // WO-332@v1: resolve one payload for this explicit rung.
+            let payload = streamable_gate(&platform)?;
             if let Err(reason) = memfd_supported(target, &payload, deploy_id) {
                 return Err(anyhow!(
                     "--deploy memfd requested but {target} cannot run the dependency-free memfd/fexecve loader: {reason}"
                 ));
             }
             eprintln!("[bulwark] deploy rung: memfd on {target}");
-            Ok(memfd_remote(payload, deploy_id))
+            // WO-332@v1: carry the probed payload into the launch plan.
+            Ok(memfd_remote(Some(payload), deploy_id))
         }
         DeployMode::Shm => {
             if let Err(reason) = shm_supported(target) {
@@ -707,7 +886,8 @@ pub fn resolve_remote_bulwark(
                     "--deploy shm requested but {target} has no writable and executable {REMOTE_SHM} rung: {reason}"
                 ));
             }
-            let payload = streamable_gate_path(&platform)?;
+            // WO-332@v1: resolve one payload for this explicit rung.
+            let payload = streamable_gate(&platform)?;
             eprintln!("[bulwark] deploy rung: /dev/shm on {target}");
             Ok(shm_remote(payload, deploy_id))
         }
@@ -734,28 +914,35 @@ pub fn resolve_remote_bulwark(
             Ok(path_remote(DeploySource::Dist, path, Some(cleanup_dir)))
         }
         DeployMode::Auto => {
-            match streamable_gate_path(&platform) {
-                Ok(payload) => match memfd_supported(target, &payload, deploy_id) {
+            // WO-332@v1: reuse either the verified file or the failure for the shm rung.
+            let payload = streamable_gate(&platform);
+            check_download_stop()?;
+            match payload {
+                Ok(ref artifact) => match memfd_supported(target, artifact, deploy_id) {
                     Ok(()) => {
                         eprintln!("[bulwark] deploy rung: memfd on {target}");
-                        return Ok(memfd_remote(payload, deploy_id));
+                        // WO-332@v1: move the probed payload into the selected plan.
+                        return payload.map(|file| memfd_remote(Some(file), deploy_id));
                     }
                     Err(reason) => {
                         eprintln!("[bulwark] WARN memfd rung unavailable: {reason}");
                     }
                 },
-                Err(e) => {
-                    eprintln!("[bulwark] WARN streamable gate unavailable for memfd/shm: {e}");
+                Err(ref e) => {
+                    // WO-332@v1: report the full preparation error and retain it for fallback.
+                    eprintln!("[bulwark] WARN streamable gate unavailable for memfd/shm: {e:#}");
                 }
             }
             match shm_supported(target) {
-                Ok(()) => match streamable_gate_path(&platform) {
+                // WO-332@v1: use the saved preparation result without fetching again.
+                Ok(()) => match payload {
                     Ok(payload) => {
                         eprintln!("[bulwark] deploy rung: /dev/shm on {target}");
                         return Ok(shm_remote(payload, deploy_id));
                     }
                     Err(e) => {
-                        eprintln!("[bulwark] WARN /dev/shm rung unavailable: {e}");
+                        // WO-332@v1: retain the underlying download error in the warning.
+                        eprintln!("[bulwark] WARN /dev/shm rung unavailable: {e:#}");
                     }
                 },
                 Err(reason) => {
@@ -910,8 +1097,12 @@ mod tests {
 
     #[test]
     // WO-92@v1: keep memfd execution independent of remote runtime packages.
+    // WO-332@v1: exercise the updated plan with a local path.
     fn memfd_invocation_uses_dependency_free_fexecve_loader() {
-        let r = memfd_remote(PathBuf::from("/tmp/static-bulwark"), "run42");
+        let r = memfd_remote(
+            Some(GatePayload::Local(PathBuf::from("/tmp/static-bulwark"))),
+            "run42",
+        );
         assert_eq!(r.source(), DeploySource::Memfd);
         assert!(r.needs_binary_stdin());
         assert!(!r.gate_invocation().contains("python3"));
@@ -928,8 +1119,9 @@ mod tests {
 
     #[test]
     // WO-94@v1: keep the memfd probe on the gate's sudo execution path.
+    // WO-332@v1: verify the probe command can be built before opening stdin.
     fn memfd_probe_exercises_loader_and_removes_probe_dir() {
-        let r = memfd_remote(PathBuf::from("/tmp/static-bulwark"), "probe42");
+        let r = memfd_remote(None, "probe42");
         let s = memfd_probe_script(&r);
         assert!(s.contains("trap cleanup EXIT INT TERM HUP"));
         assert!(s.contains(r.gate_invocation()));
@@ -952,8 +1144,12 @@ mod tests {
 
     #[test]
     // WO-86@v1: write the payload before invoking the shared-memory fallback.
+    // WO-332@v1: verify shared-memory staging with the resolved payload type.
     fn shm_remote_writes_payload_before_exec() {
-        let r = shm_remote(PathBuf::from("/tmp/static-bulwark"), "run42");
+        let r = shm_remote(
+            GatePayload::Local(PathBuf::from("/tmp/static-bulwark")),
+            "run42",
+        );
         assert_eq!(r.source(), DeploySource::Shm);
         assert!(r.needs_binary_stdin());
         let prelude = r.prelude().unwrap();
