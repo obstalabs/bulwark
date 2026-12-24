@@ -340,3 +340,411 @@ fn remote_split_denies_then_caches_allow_session() {
         "the allow receipt must follow the deny receipt; receipts:\n{body}"
     );
 }
+
+// WO-333@v1: exercise the real launcher and cleanup script without a remote kernel or sudo.
+struct RemoteTeardown {
+    root: PathBuf,
+    cli: std::process::Child,
+    reaped: bool,
+}
+
+// WO-333@v1: drive the launcher and observe its teardown.
+impl RemoteTeardown {
+    // WO-333@v1: use command doubles so the teardown regression runs on macOS and Linux.
+    fn start(mode: &str, agent_code: &str) -> Self {
+        use std::os::unix::process::CommandExt;
+
+        let root = scratch(&format!("teardown-{mode}-{agent_code}"));
+        mkfifo(&root.join("hold"));
+        let ssh = r#"#!/bin/sh
+set -eu
+wait_reaped() {
+  while [ ! -s "$WO333_ROOT/$1.pid" ]; do sleep 0.01; done
+  pid=$(cat "$WO333_ROOT/$1.pid")
+  while kill -0 "$pid" 2>/dev/null; do sleep 0.01; done
+}
+for command do :; done
+case "$command" in
+  'id -u') echo 0; exit 0 ;;
+  *'getent passwd'*) echo 60001; exit 0 ;;
+  'command -v bulwark') echo bulwark; exit 0 ;;
+  *'run --consent remote'*)
+    printf '%s\n' "$$" > "$WO333_ROOT/gate.pid"
+    case "$WO333_MODE" in
+      delayed|delayed_pipe|verdict_before_eof) ;;
+      lane_then_result)
+        touch "$WO333_ROOT/teardown"
+        wait_reaped verdict
+        exit "$WO333_CODE"
+        ;;
+      disconnect)
+        touch "$WO333_ROOT/teardown"
+        for lane in prompt verdict; do wait_reaped "$lane"; done
+        exit 255
+        ;;
+      *)
+        touch "$WO333_ROOT/teardown"
+        exec /bin/cat "$WO333_ROOT/hold"
+        ;;
+    esac
+    ;;
+  *'exec cat '*|*'conv=nocreat status=none'*)
+    case "$command" in *'exec cat '*) lane=prompt ;; *) lane=verdict ;; esac
+    printf '%s\n' "$$" > "$WO333_ROOT/$lane.pid"
+    while [ ! -f "$WO333_ROOT/teardown" ]; do sleep 0.01; done
+    case "$WO333_MODE:$lane" in
+      delayed_pipe:verdict) wait_reaped prompt; exit 141 ;;
+      verdict_before_eof:verdict) exit 141 ;;
+      verdict_before_eof:prompt) wait_reaped verdict ;;
+      lane_then_result:prompt) exec /bin/cat "$WO333_ROOT/hold" ;;
+      lane_then_result:verdict) exit 141 ;;
+      grace:prompt|group_stop:*) exec /bin/cat "$WO333_ROOT/hold" ;;
+      grace:verdict)
+        while [ ! -f "$WO333_ROOT/release" ]; do sleep 0.01; done
+        exit 141
+        ;;
+      verdict_first:prompt) wait_reaped verdict; exit 1 ;;
+      absent:verdict|absent_prompt:prompt) exit 74 ;;
+      disconnect:*) exit 255 ;;
+    esac
+    exit 0
+    ;;
+esac
+command=$(printf '%s\n' "$command" | sed 's|/tmp/bulwark-remote-|./bulwark-remote-|g')
+exec /bin/sh -c "$command"
+"#;
+        let sudo = r#"#!/bin/sh
+set -eu
+if [ "$1" = -n ]; then
+  if [ ! -f "$WO333_ROOT/teardown" ]; then
+    touch "$WO333_ROOT/teardown"
+    for lane in prompt verdict; do
+      while [ ! -s "$WO333_ROOT/$lane.pid" ]; do sleep 0.01; done
+      pid=$(cat "$WO333_ROOT/$lane.pid")
+      while kill -0 "$pid" 2>/dev/null; do sleep 0.01; done
+    done
+    sleep 5
+  fi
+  shift
+  "$@"
+  echo done >> "$WO333_ROOT/cleanup"
+  exit 0
+fi
+while [ "$1" != --receipts ]; do shift; done
+receipt=${2##*/}
+while [ "$1" != -- ]; do shift; done
+shift
+rc=0
+"$@" || rc=$?
+printf '%s\n' '{"kind":"summary","file":{"state":"finished","dropped":0}}' > "$WO333_ROOT/$receipt"
+exit "$rc"
+"#;
+        for (name, script) in [("ssh", ssh), ("sudo", sudo)] {
+            fs::write(root.join(name), script).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cli = Command::new(bin())
+            .args([
+                "ssh",
+                "fixture.invalid",
+                "--deploy",
+                "never",
+                "--auto-worker-uid",
+                "--protect",
+                "/fixture/guarded",
+                "--auto",
+                "deny",
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("exit {agent_code}"),
+            ])
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    root.as_path(),
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .env("WO333_ROOT", &root)
+            .env("WO333_MODE", mode)
+            .env("WO333_CODE", agent_code)
+            .current_dir(&root)
+            .stderr(fs::File::create(root.join("stderr")).unwrap())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Self {
+            root,
+            cli,
+            reaped: false,
+        }
+    }
+
+    // WO-333@v1: bound fixture waits while polling an observable event.
+    fn until<T>(&self, bound: Duration, mut observe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(value) = observe() {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture timed out after {bound:?}\n{}",
+                self.stderr()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // WO-333@v1: capture the actual launcher diagnostic for status and timeout assertions.
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.root.join("stderr")).unwrap()
+    }
+
+    // WO-333@v1: bound how long the launcher takes to return its result.
+    fn wait(&mut self, bound: Duration) -> i32 {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(status) = self.cli.try_wait().unwrap() {
+                self.reaped = true;
+                return status.code().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "launcher timed out after {bound:?}\n{}",
+                self.stderr()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+// WO-333@v1: release the fixture processes and files.
+impl Drop for RemoteTeardown {
+    // WO-333@v1: signal the process group only while its leader PID is still reserved.
+    fn drop(&mut self) {
+        if !self.reaped {
+            unsafe { libc::kill(-(self.cli.id() as i32), libc::SIGKILL) };
+            let _ = self.cli.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+// WO-333@v1: require the original agent result after a five-second cleanup.
+#[test]
+fn remote_teardown_preserves_agent_status_and_evidence() {
+    let mut failures = Vec::new();
+    for (mode, agent_code, expected) in [
+        ("delayed", "0", 0),
+        ("delayed", "23", 23),
+        ("delayed_pipe", "0", 0),
+        ("delayed_pipe", "23", 23),
+    ] {
+        let mut run = RemoteTeardown::start(mode, agent_code);
+        let actual = run.wait(Duration::from_secs(12));
+        if actual != expected || run.stderr().contains("lane closed before the gate") {
+            failures.push(format!(
+                "{mode}: expected {expected}, got {actual}\n{}",
+                run.stderr()
+            ));
+            continue;
+        }
+        assert_eq!(
+            fs::read_to_string(run.root.join("cleanup")).unwrap(),
+            "done\ndone\n"
+        );
+        assert!(!fs::read_dir(&run.root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bulwark-remote-")
+        }));
+        let stderr = run.stderr();
+        let receipt = stderr
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("[bulwark] remote receipts (exit): /var/lib/bulwark/ssh/")
+            })
+            .unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(run.root.join(receipt)).unwrap()).unwrap();
+        assert_eq!(summary["file"]["state"], "finished");
+        assert_eq!(summary["file"]["dropped"], 0);
+        assert!(
+            !stderr.contains("remote record may be incomplete"),
+            "{stderr}"
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// WO-333@v1: the absence sentinel fails immediately on either lane.
+#[test]
+fn remote_teardown_absent_controls_are_immediate() {
+    for (mode, lane) in [("absent", "verdict"), ("absent_prompt", "prompt")] {
+        let mut run = RemoteTeardown::start(mode, "0");
+        run.until(Duration::from_secs(5), || {
+            run.root.join("teardown").exists().then_some(())
+        });
+        assert_eq!(run.wait(Duration::from_millis(1500)), 1);
+        let stderr = run.stderr();
+        assert!(
+            stderr.contains(&format!(
+                "remote {lane} lane closed before the gate (status exit status: 74)"
+            )),
+            "{stderr}"
+        );
+    }
+}
+
+// WO-333@v1: a verdict exit gets the two-second grace while the prompt stays open.
+#[test]
+fn remote_teardown_failed_verdict_waits_and_reaps() {
+    let mut run = RemoteTeardown::start("grace", "0");
+    let pids: Vec<libc::pid_t> = ["gate", "prompt", "verdict"]
+        .into_iter()
+        .map(|lane| {
+            run.until(Duration::from_secs(5), || {
+                fs::read_to_string(run.root.join(format!("{lane}.pid")))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+        })
+        .collect();
+
+    let started = Instant::now();
+    fs::write(run.root.join("release"), "").unwrap();
+    assert_eq!(run.wait(Duration::from_secs(5)), 1);
+    let stderr = run.stderr();
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "lane failed after {:?}\n{stderr}",
+        started.elapsed()
+    );
+    assert!(
+        stderr.contains("remote verdict lane closed before the gate (status exit status: 141)"),
+        "{stderr}"
+    );
+    for pid in pids {
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "transport {pid} survived"
+        );
+    }
+}
+
+// WO-333@v1: clean verdict EOF cannot extend the grace for a prompt failure.
+#[test]
+fn remote_teardown_clean_verdict_does_not_mask_prompt_failure() {
+    let started = Instant::now();
+    let mut run = RemoteTeardown::start("verdict_first", "0");
+    assert_eq!(run.wait(Duration::from_secs(5)), 1);
+    let stderr = run.stderr();
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "lane failed after {:?}\n{stderr}",
+        started.elapsed()
+    );
+    assert!(stderr.contains("lane closed before the gate"), "{stderr}");
+}
+
+// WO-333@v1: release the main disconnect only after the launcher reaps both lanes.
+#[test]
+fn remote_teardown_disconnect_after_lanes_preserves_status() {
+    let mut run = RemoteTeardown::start("disconnect", "0");
+    assert_eq!(run.wait(Duration::from_secs(5)), 255, "{}", run.stderr());
+}
+
+// WO-333@v1: signal the launcher and its three active transports together.
+#[test]
+fn remote_teardown_process_group_stop_wins() {
+    let mut run = RemoteTeardown::start("group_stop", "0");
+    for lane in ["gate", "prompt", "verdict"] {
+        run.until(Duration::from_secs(5), || {
+            run.root.join(format!("{lane}.pid")).exists().then_some(())
+        });
+    }
+    assert_eq!(
+        unsafe { libc::kill(-(run.cli.id() as i32), libc::SIGTERM) },
+        0
+    );
+    assert_eq!(
+        run.wait(Duration::from_millis(1500)),
+        128 + libc::SIGTERM,
+        "{}",
+        run.stderr()
+    );
+    let stderr = run.stderr();
+    assert!(!stderr.contains("lane closed before the gate"), "{stderr}");
+}
+
+// WO-333@v1: keep the main result wait bounded after clean EOF.
+#[test]
+fn remote_teardown_without_result_times_out() {
+    let started = Instant::now();
+    let mut run = RemoteTeardown::start("unanswered", "0");
+    assert_eq!(run.wait(Duration::from_secs(35)), 1);
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("remote run ended but its result was not received within 30 seconds"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("lane closed before the gate"), "{stderr}");
+    assert!(started.elapsed() >= Duration::from_secs(30));
+}
+
+// WO-333@v1: keep a pending remote result interruptible.
+#[test]
+fn remote_teardown_wait_is_interruptible() {
+    let mut run = RemoteTeardown::start("unanswered", "0");
+    run.until(Duration::from_secs(5), || {
+        let pid: libc::pid_t = fs::read_to_string(run.root.join("prompt.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+    });
+    assert_eq!(unsafe { libc::kill(run.cli.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(run.wait(Duration::from_millis(1500)), 128 + libc::SIGTERM);
+}
+
+// WO-333@v1: a verdict lane that dies before prompt EOF must not shorten the result wait.
+#[test]
+fn remote_teardown_verdict_failure_before_prompt_eof_keeps_the_result() {
+    // WO-333@v1: the cleanup double outlasts the short grace, so only the EOF rule can pass.
+    for (agent_code, expected) in [("0", 0), ("23", 23)] {
+        let mut run = RemoteTeardown::start("verdict_before_eof", agent_code);
+        let actual = run.wait(Duration::from_secs(12));
+        assert_eq!(actual, expected, "{}", run.stderr());
+        assert!(
+            !run.stderr().contains("lane closed before the gate"),
+            "{}",
+            run.stderr()
+        );
+    }
+}
+
+// WO-333@v1: a result that follows an earlier failed lane inside the grace is still reported.
+#[test]
+fn remote_teardown_result_after_failed_lane_is_reported() {
+    // WO-333@v1: the main session exits only once the failed lane has been reaped.
+    for (agent_code, expected) in [("0", 0), ("23", 23)] {
+        let mut run = RemoteTeardown::start("lane_then_result", agent_code);
+        let actual = run.wait(Duration::from_secs(12));
+        assert_eq!(actual, expected, "{}", run.stderr());
+        assert!(
+            !run.stderr().contains("lane closed before the gate"),
+            "{}",
+            run.stderr()
+        );
+    }
+}

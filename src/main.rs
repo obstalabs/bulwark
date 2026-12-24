@@ -2140,7 +2140,7 @@ const REMOTE_KEEPALIVE_WATCHDOG_POLL: Duration = Duration::from_millis(100);
 // existing 2 s grace and 2 s SIGTERM-to-kill drain, under 1 s of watchdog and
 // event-loop polling, and 5 s headroom for a loaded host. A unit test pins this
 // sum against the gate's own drain constants so the documented number cannot drift.
-#[cfg(all(test, target_os = "linux"))]
+// WO-333@v1: share the existing 25-second stop bound with the client result wait.
 const REMOTE_STOP_BOUND: Duration = Duration::from_secs(25);
 
 // WO-209: a probe the full prompt queue refused waits here (its issue stamp in ms)
@@ -2423,7 +2423,10 @@ const REMOTE_LANE_ABSENT_EXIT_CODE: i32 = 74;
 // WO-182@v1: observe control-session failure without blocking on the primary gate.
 const REMOTE_CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 // WO-182@v1: allow the primary SSH session to report a gate that just closed its FIFOs.
+// WO-333@v1: retain the release grace for lane exits before clean prompt EOF.
 const REMOTE_CONTROL_EXIT_GRACE: Duration = Duration::from_secs(2);
+// WO-333@v1: allow the remote stop bound plus five seconds for cleanup after clean prompt EOF.
+const REMOTE_RESULT_WAIT_BOUND: Duration = Duration::from_secs(REMOTE_STOP_BOUND.as_secs() + 5);
 
 // WO-182@v1: make a missing or non-FIFO remote lane a terminal launcher error.
 fn build_remote_lane_wait(fifo: &str, attempts: u16, interval: &str) -> String {
@@ -2463,38 +2466,6 @@ fn build_remote_verdict_writer(fifo: &str, attempts: u16, interval: &str) -> Str
     )
 }
 
-// WO-182@v1: classify a control exit without conflating normal teardown with absence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemoteControlExitAction {
-    WaitForGate,
-    ReturnGate,
-    FailLane,
-}
-
-// WO-182@v1: keep the lane-absence sentinel immediate while bounding ordinary EOF grace.
-fn classify_remote_control_exit(
-    control_code: Option<i32>,
-    gate_exited: bool,
-    grace_expired: bool,
-) -> RemoteControlExitAction {
-    if control_code == Some(REMOTE_LANE_ABSENT_EXIT_CODE) {
-        RemoteControlExitAction::FailLane
-    } else if gate_exited {
-        RemoteControlExitAction::ReturnGate
-    } else if grace_expired {
-        RemoteControlExitAction::FailLane
-    } else {
-        RemoteControlExitAction::WaitForGate
-    }
-}
-
-// WO-182@v1: retain the first ordinary control exit while the gate reports its status.
-struct PendingRemoteControlExit {
-    lane: &'static str,
-    status: std::process::ExitStatus,
-    deadline: std::time::Instant,
-}
-
 // WO-182@v1: reap every SSH session before returning any control-watch failure.
 fn stop_remote_gate_and_controls(
     gate: &mut std::process::Child,
@@ -2512,111 +2483,98 @@ fn stop_remote_gate_and_controls(
 // WO-182@v1: fail absent lanes immediately and let normal teardown report gate status.
 // WO-209@v1: `Ok(None)` reports a local stop signal — the transports were reaped
 // here and the remote tree drains through the gate's own shutdown, not a new kill.
+// WO-333@v1: give clean prompt EOF a bounded result wait while keeping other lane exits on the release grace.
 fn wait_remote_gate_and_controls(
     gate: &mut std::process::Child,
     prompt_reader: &mut std::process::Child,
     verdict_writer: &mut std::process::Child,
 ) -> Result<Option<std::process::ExitStatus>> {
-    let mut prompt_closed = false;
-    let mut verdict_closed = false;
-    let mut pending: Option<PendingRemoteControlExit> = None;
+    // WO-333@v1: retain the first ordinary lane exit and independently track clean prompt EOF.
+    let mut pending_exit = None;
+    let mut result_deadline = None;
 
-    loop {
+    // WO-333@v1: route every failure through transport reaping and the final stop check.
+    let failure = 'watch: loop {
         // WO-209@v1: a trapped SIGTERM/SIGINT/SIGHUP closes all three ssh sessions
         // promptly; the remote gate drains via SIGHUP (pty) or the liveness window.
         if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
             stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
             return Ok(None);
         }
-        let gate_status = match gate.try_wait() {
+        // WO-333@v1: defer poll errors to the same cleanup path as lane failures.
+        let gate_status = match gate.try_wait().context("poll remote gate session") {
             Ok(status) => status,
-            Err(error) => {
-                stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
-                return Err(error).context("poll remote gate session");
-            }
+            Err(error) => break error,
         };
 
-        if !prompt_closed {
-            match prompt_reader.try_wait() {
-                Ok(Some(status)) => {
-                    prompt_closed = true;
-                    let exit = PendingRemoteControlExit {
-                        lane: "prompt",
+        // WO-333@v1: poll both lanes before accepting a result so either absence sentinel can win.
+        for (lane, outcome) in [
+            ("prompt", prompt_reader.try_wait()),
+            ("verdict", verdict_writer.try_wait()),
+        ] {
+            let status = match outcome.with_context(|| format!("poll remote {lane} lane")) {
+                Ok(Some(status)) => status,
+                Ok(None) => continue,
+                Err(error) => break 'watch error,
+            };
+            if status.code() == Some(REMOTE_LANE_ABSENT_EXIT_CODE) {
+                break 'watch anyhow::anyhow!(
+                    "remote {lane} lane closed before the gate (status {status})"
+                );
+            }
+            // WO-333@v1: only prompt EOF can replace the short grace with the result wait.
+            if lane == "prompt" && status.success() {
+                result_deadline
+                    .get_or_insert_with(|| std::time::Instant::now() + REMOTE_RESULT_WAIT_BOUND);
+            } else {
+                pending_exit.get_or_insert_with(|| {
+                    (
+                        lane,
                         status,
-                        deadline: std::time::Instant::now() + REMOTE_CONTROL_EXIT_GRACE,
-                    };
-                    if status.code() == Some(REMOTE_LANE_ABSENT_EXIT_CODE) {
-                        pending = Some(exit);
-                    } else {
-                        pending.get_or_insert(exit);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
-                    return Err(error).context("poll remote prompt lane");
-                }
+                        std::time::Instant::now() + REMOTE_CONTROL_EXIT_GRACE,
+                    )
+                });
             }
         }
 
-        if !verdict_closed {
-            match verdict_writer.try_wait() {
-                Ok(Some(status)) => {
-                    verdict_closed = true;
-                    let exit = PendingRemoteControlExit {
-                        lane: "verdict",
-                        status,
-                        deadline: std::time::Instant::now() + REMOTE_CONTROL_EXIT_GRACE,
-                    };
-                    if status.code() == Some(REMOTE_LANE_ABSENT_EXIT_CODE) {
-                        pending = Some(exit);
-                    } else {
-                        pending.get_or_insert(exit);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
-                    return Err(error).context("poll remote verdict lane");
-                }
+        // WO-333@v1: an observed gate result wins over ordinary lane exits.
+        if let Some(status) = gate_status {
+            if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
+                return Ok(None);
             }
-        }
-
-        if let Some(exit) = pending.as_ref() {
-            match classify_remote_control_exit(
-                exit.status.code(),
-                gate_status.is_some(),
-                std::time::Instant::now() >= exit.deadline,
-            ) {
-                RemoteControlExitAction::ReturnGate => {
-                    return Ok(Some(gate_status.expect("classified exited gate")));
-                }
-                RemoteControlExitAction::FailLane => {
-                    let message = format!(
-                        "remote {} lane closed before the gate (status {})",
-                        exit.lane, exit.status
-                    );
-                    stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
-                    anyhow::bail!(message);
-                }
-                RemoteControlExitAction::WaitForGate => {}
-            }
-        } else if let Some(status) = gate_status {
             return Ok(Some(status));
         }
 
-        let wait = pending
-            .as_ref()
-            .map(|exit| {
-                exit.deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(REMOTE_CONTROL_POLL_INTERVAL)
-            })
-            .unwrap_or(REMOTE_CONTROL_POLL_INTERVAL);
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
+        // WO-333@v1: use the prompt deadline when present and preserve the release lane diagnostic otherwise.
+        let now = std::time::Instant::now();
+        let wait = if let Some(deadline) = result_deadline {
+            if now >= deadline {
+                break anyhow::anyhow!(
+                    "remote run ended but its result was not received within {} seconds",
+                    REMOTE_RESULT_WAIT_BOUND.as_secs()
+                );
+            }
+            (deadline - now).min(REMOTE_CONTROL_POLL_INTERVAL)
+        } else if let Some((lane, status, deadline)) = pending_exit {
+            if now >= deadline {
+                break anyhow::anyhow!(
+                    "remote {lane} lane closed before the gate (status {status})"
+                );
+            }
+            (deadline - now).min(REMOTE_CONTROL_POLL_INTERVAL)
+        } else {
+            REMOTE_CONTROL_POLL_INTERVAL
+        };
+        std::thread::sleep(wait);
+    };
+
+    // WO-333@v1: a process-group stop can close a lane between the initial signal check and reaping.
+    stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
+    if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+        return Ok(None);
     }
+    Err(failure)
 }
 
 // WO-315: distinguish the shared root default from paths picked by the caller or user environment.
@@ -8144,24 +8102,43 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
     }
 
     // WO-182@v1: distinguish missing lanes from ordinary control teardown.
+    // WO-333@v1: reap command doubles before polling to make already-reported results deterministic.
     #[test]
-    fn remote_control_exit_classification_preserves_gate_status() {
-        assert!(matches!(
-            classify_remote_control_exit(Some(REMOTE_LANE_ABSENT_EXIT_CODE), false, false),
-            RemoteControlExitAction::FailLane
-        ));
-        assert!(matches!(
-            classify_remote_control_exit(Some(0), true, false),
-            RemoteControlExitAction::ReturnGate
-        ));
-        assert!(matches!(
-            classify_remote_control_exit(Some(1), false, false),
-            RemoteControlExitAction::WaitForGate
-        ));
-        assert!(matches!(
-            classify_remote_control_exit(Some(1), false, true),
-            RemoteControlExitAction::FailLane
-        ));
+    fn remote_control_exit_preserves_observed_gate_result() {
+        let exited = |code: &str| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            child
+        };
+        let mut failures = Vec::new();
+        for (gate, prompt, verdict, expected) in [
+            ("0", "0", "141", Some(0)),
+            ("23", "1", "0", Some(23)),
+            ("255", "255", "255", Some(255)),
+            ("0", "141", "74", None),
+            ("23", "74", "141", None),
+        ] {
+            let result = wait_remote_gate_and_controls(
+                &mut exited(gate),
+                &mut exited(prompt),
+                &mut exited(verdict),
+            );
+            let matched = match expected {
+                Some(code) => matches!(&result, Ok(Some(status)) if status.code() == Some(code)),
+                None => {
+                    matches!(&result, Err(error) if error.to_string().contains("exit status: 74"))
+                }
+            };
+            if !matched {
+                failures.push(format!(
+                    "gate {gate}, prompt {prompt}, verdict {verdict}: {result:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // WO-209@v1: the keepalive line must stay opaque to the existing verdict
