@@ -214,6 +214,18 @@ deliberately orphans itself with a double-`fork()` is still attributed to the
 tree and gated, rather than escaping by shedding its parent link. The tested
 matrix is in [docs/containment-boundaries.md](docs/containment-boundaries.md).
 
+## Remote usage with `bulwark ssh`
+
+<!-- WO-332@v1: document when the client contacts its release host and how to opt out. -->
+With the default `--deploy auto`, `bulwark ssh` may download the matching static
+Linux gate from its own release when it prepares a streamed deploy and a
+compatible local gate is unavailable. The same applies to `--deploy memfd` and
+`--deploy shm`. The client announces the fetch on stderr before contacting the
+release host, verifies the archive checksum, and downloads the local gate at
+most once per run, with no cache. Set `BULWARK_GATE_BINARY` to a compatible local
+gate or pass `--deploy never` to use an installed remote gate and avoid the
+download.
+
 ## Agent-operated, but the clamp is a ratchet
 
 Bulwark is built to be operated by an agent, not only a human: in a fleet, an

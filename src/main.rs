@@ -797,6 +797,7 @@ enum Cmd {
     },
 }
 
+// WO-332@v1: preserve signal exit status after local deployment cleanup.
 // WO-85@v1: dispatch private memfd loader entrypoints before parsing public commands.
 fn main() -> Result<()> {
     let mut raw_args = std::env::args();
@@ -1080,7 +1081,13 @@ fn main() -> Result<()> {
                 state: state.as_deref(),
                 command: &command,
             };
-            let code = cmd_ssh(ssh)?;
+            // WO-332@v1: report a stop during download after the cleanup guard has unwound.
+            let result = cmd_ssh(ssh);
+            let signal = SSH_STOP_SIGNAL.load(Ordering::SeqCst);
+            if result.is_err() && signal != 0 {
+                exit(128 + signal);
+            }
+            let code = result?;
             exit(code);
         }
     }
@@ -2193,16 +2200,29 @@ extern "C" fn on_ssh_stop_signal(sig: libc::c_int) {
 // WO-209@v1: a SIGTERM/SIGINT/SIGHUP to the LOCAL `bulwark ssh` pid must close
 // the ssh transports instead of orphaning them (the verified WO-209 leak). Only
 // the ssh dispatcher installs these; local `bulwark run` is untouched.
+// WO-332@v1: share signal setup with the scoped download handlers.
 fn install_ssh_stop_handlers() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let _ = set_ssh_stop_handler(sig, std::ptr::null_mut());
+    }
+}
+
+// WO-332@v1: allow download setup to save and restore the prior signal action.
+fn set_ssh_stop_handler(
+    signal: libc::c_int,
+    previous: *mut libc::sigaction,
+) -> std::io::Result<()> {
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = on_ssh_stop_signal as extern "C" fn(libc::c_int) as usize;
     action.sa_flags = 0;
     unsafe {
         libc::sigemptyset(&mut action.sa_mask);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaction(sig, &action, std::ptr::null_mut());
+        // WO-332@v1: let the caller register cleanup only after sigaction succeeds.
+        if libc::sigaction(signal, &action, previous) == -1 {
+            return Err(std::io::Error::last_os_error());
         }
     }
+    Ok(())
 }
 
 // WO-209@v1: one option set for every long-lived ssh session (primary, prompt,
@@ -2267,10 +2287,12 @@ fn ssh_session_command() -> std::process::Command {
 }
 
 // WO-85@v1: stream an optional deployment payload into the remote bootstrap.
+// WO-332@v1: pass the already open gate file to SSH stdin.
 fn spawn_remote_script(
     target: &str,
     remote_script: &str,
-    payload_path: Option<&std::path::Path>,
+    // WO-332@v1: the caller resolves and opens any streamed payload.
+    payload: Option<std::fs::File>,
     allocate_tty: bool,
 ) -> Result<std::process::Child> {
     // WO-209@v1: shared keepalive + parent-death options; -tt stays before the host.
@@ -2279,9 +2301,8 @@ fn spawn_remote_script(
         cmd.arg("-tt");
     }
     cmd.arg(target).arg(remote_script);
-    if let Some(path) = payload_path {
-        let payload = std::fs::File::open(path)
-            .with_context(|| format!("open streamable gate payload {}", path.display()))?;
+    // WO-332@v1: use the same verified inode even after staging cleanup.
+    if let Some(payload) = payload {
         cmd.stdin(payload);
     } else {
         cmd.stdin(std::process::Stdio::null());
@@ -2291,13 +2312,15 @@ fn spawn_remote_script(
 }
 
 // WO-85@v1: wait for a streamed remote bootstrap and preserve its exit status.
+// WO-332@v1: forward the open gate file for synchronous launches.
 fn run_remote_script_status(
     target: &str,
     remote_script: &str,
-    payload_path: Option<&std::path::Path>,
+    // WO-332@v1: accept the same payload type as the asynchronous launch.
+    payload: Option<std::fs::File>,
     allocate_tty: bool,
 ) -> Result<std::process::ExitStatus> {
-    let mut child = spawn_remote_script(target, remote_script, payload_path, allocate_tty)?;
+    let mut child = spawn_remote_script(target, remote_script, payload, allocate_tty)?;
     child.wait().context("remote session failed")
 }
 
@@ -2668,6 +2691,7 @@ fn prepare_ssh_receipts(explicit: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+// WO-332@v1: stream the verified gate into the supervised SSH session.
 // WO-9@v1: coordinate the remote gate and its prompt and verdict lanes.
 fn cmd_ssh(args: SshArgs) -> Result<i32> {
     use std::io::{BufRead, BufReader, Write};
@@ -2889,7 +2913,8 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
     let mut gate = spawn_remote_script(
         target,
         &remote_script,
-        remote_bulwark.payload_path(),
+        // WO-332@v1: stream the open payload without a local download path.
+        remote_bulwark.open_payload()?,
         !remote_bulwark.needs_binary_stdin(),
     )?;
 
@@ -3025,6 +3050,7 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
 /// remote agent. Non-interactive (no consent lanes, no operator relay): the remote
 /// `bulwark run --hardened` installs the floor then becomes the agent, so there is
 /// no supervisor to kill and gate death cannot widen access.
+// WO-332@v1: use one verified gate file for the hardened preflight and launch.
 fn cmd_ssh_hardened(
     target: &str,
     allow: &[String],
@@ -3045,8 +3071,9 @@ fn cmd_ssh_hardened(
         remote_bulwark.prelude(),
         remote_bulwark.cleanup_dir(),
     );
+    // WO-332@v1: rewind the same gate for preflight and final launch.
     let check =
-        run_remote_script_status(target, &check_script, remote_bulwark.payload_path(), false)
+        run_remote_script_status(target, &check_script, remote_bulwark.open_payload()?, false)
             .with_context(|| format!("cannot ssh to {target} for the Landlock preflight"))?;
     if !check.success() {
         anyhow::bail!(
@@ -3090,7 +3117,8 @@ fn cmd_ssh_hardened(
     let status = run_remote_script_status(
         target,
         &remote_script,
-        remote_bulwark.payload_path(),
+        // WO-332@v1: stream the open payload without a local download path.
+        remote_bulwark.open_payload()?,
         !remote_bulwark.needs_binary_stdin(),
     )?;
 

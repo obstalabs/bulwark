@@ -106,6 +106,16 @@ process tree are denied at the kernel (EPERM) before any bytes reach the reader.
 Run an agent on a remote Linux host under enforcement, with consent routed to the
 local operator. Enforcement is on the remote kernel; SSH is only transport.
 
+<!-- WO-332@v1: document when the client contacts its release host and how to opt out. -->
+With the default `--deploy auto`, `bulwark ssh` may download the matching static
+Linux gate from its own release when it prepares a streamed deploy and a
+compatible local gate is unavailable. The same applies to `--deploy memfd` and
+`--deploy shm`. The client announces the fetch on stderr before contacting the
+release host, verifies the archive checksum, and downloads the local gate at
+most once per run, with no cache. Set `BULWARK_GATE_BINARY` to a compatible local
+gate or pass `--deploy never` to use an installed remote gate and avoid the
+download.
+
 Consent dispatch, with or without `--auto`, refuses to launch unless the remote
 agent runs under `--auto-worker-uid` or a `--worker-uid` other than root and the
 SSH login user. The consent lanes are owned by the SSH login user, so an agent
