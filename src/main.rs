@@ -1795,26 +1795,6 @@ fn describe_g3_stat_error(path: &str, origin: &str, other: bool, err: &std::io::
 /// behavior is regression-locked by a unit test: the hivebus handoff is placed by
 /// a SEPARATE ssh session (see `place_hivebus_material`), never woven into this
 /// script — so this output does not depend on the hivebus flags at all.
-/// An unguessable hex token for the remote run-directory name, so an attacker on
-/// the remote host cannot predict the path (in world-writable /tmp) and
-/// pre-squat the consent lanes. Reads the OS CSPRNG; on the (very unlikely)
-/// failure to read it, falls back to time+pid — degraded entropy, but the gate
-/// script's fail-closed `mkdir`/`mkfifo` remain the structural backstop.
-// WO-75@v1: make each remote consent directory impractical to predict and pre-squat.
-fn rand_token() -> String {
-    let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-            return buf.iter().map(|b| format!("{b:02x}")).collect();
-        }
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:x}{:x}", std::process::id())
-}
-
 // WO-85@v1: compose streamed remote deployment into the gate bootstrap script.
 // WO-87@v1: remove both run and deployment directories on every script exit.
 // WO-153@v1: create the remote run directory once before any material is placed.
@@ -1944,7 +1924,14 @@ fn build_gate_script(
     let remote_invocation = invocation_with_worker_env(remote_invocation, &env_prefix);
     let state = remote_state_arg(state);
     let deploy_prelude = deploy_prelude.map(|s| format!("{s}\n")).unwrap_or_default();
-    let cleanup_targets = cleanup_targets(remote_dir, deploy_cleanup_dir);
+    // WO-222@v2: only include a streamed directory after its mkdir succeeded.
+    let (deploy_init, cleanup_targets) = match (deploy_prelude.is_empty(), deploy_cleanup_dir) {
+        (false, Some(dir)) => (
+            "deploy_owned=\n",
+            format!("{remote_dir} ${{deploy_owned:+{dir}}}"),
+        ),
+        _ => ("", cleanup_targets(remote_dir, deploy_cleanup_dir)),
+    };
     // WO-258@v1: the waiver is opt-in and absent by default, so the default script
     // is byte-identical to the pre-waiver form; when set it emits one token.
     let waiver = if allow_user_writable_engine {
@@ -1964,9 +1951,10 @@ fn build_gate_script(
     // script accepts only the same login user's directory before creating lanes.
     // WO-192@v1: hold both FIFO ends across removal to release blocked control opens.
     // WO-192@v2: confine fatal dash opens; macOS sh hangs on command exec in EXIT traps.
+    // WO-222@v2: initialize streamed directory ownership before installing cleanup.
     format!(
         r#"set -e
-cleanup() {{
+{deploy_init}cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
   # WO-192@v2: confine fatal dash opens; macOS sh hangs on command exec in EXIT traps.
@@ -2015,17 +2003,23 @@ fn hardened_remote_args(allow_args: &str, state: Option<&Path>, no_base_set: boo
     format!("{}{no_base}{allow_args}", remote_state_arg(state))
 }
 
+// WO-222@v2: launch with the gate already staged by the Landlock preflight.
 fn build_hardened_gate_script(
     remote_dir: &str,
     remote_invocation: &str,
-    deploy_prelude: Option<&str>,
     deploy_cleanup_dir: Option<&str>,
     run_args: &str,
     agent: &str,
     // WO-258@v1: opt-in waiver for a remote dev-lane engine at a user-writable path.
     allow_user_writable_engine: bool,
 ) -> String {
-    let deploy_prelude = deploy_prelude.map(|s| format!("{s}\n")).unwrap_or_default();
+    // WO-222@v2: reserve the run directory before arming its cleanup.
+    let create = deploy::remote_dir_create(remote_dir);
+    // WO-222@v2: on refusal discard only the previously staged deployment.
+    let create = match deploy_cleanup_dir {
+        Some(dir) => format!("(\n{create}\n) || {{ rm -rf {dir} 2>/dev/null || true; exit 73; }}"),
+        None => create,
+    };
     let cleanup_targets = cleanup_targets(remote_dir, deploy_cleanup_dir);
     // WO-258@v1: emit the waiver token only when requested, so the default script
     // stays unchanged.
@@ -2036,6 +2030,7 @@ fn build_hardened_gate_script(
     };
     format!(
         r#"set -e
+{create}
 cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
@@ -2043,12 +2038,9 @@ cleanup() {{
   exit "$rc"
 }}
 trap cleanup EXIT INT TERM HUP
-mkdir -p {dir}
-{deploy}{invoke} run --hardened {args}{waiver} -- {agent}
+{invoke} run --hardened {args}{waiver} -- {agent}
 "#,
-        dir = remote_dir,
         cleanup = cleanup_targets,
-        deploy = deploy_prelude,
         invoke = remote_invocation,
         args = run_args,
         agent = agent,
@@ -2059,20 +2051,29 @@ mkdir -p {dir}
 
 // WO-85@v1: run Landlock preflight through the selected streamed deployment.
 // WO-87@v1: clean a streamed deployment when preflight fails.
+// WO-222@v2: a streamed preflight may clean only its own deployment.
 fn build_hardened_preflight_script(
     remote_invocation: &str,
     deploy_prelude: Option<&str>,
     deploy_cleanup_dir: Option<&str>,
 ) -> String {
+    // WO-222@v2: cleanup needs mkdir confirmation only for streamed deployments.
+    let deploy_init = if deploy_prelude.is_some() {
+        "deploy_owned=\n"
+    } else {
+        "deploy_owned=1\n"
+    };
     let deploy_prelude = deploy_prelude.map(|s| format!("{s}\n")).unwrap_or_default();
     match deploy_cleanup_dir {
         Some(cleanup_dir) => format!(
             r#"set -e
-cleanup_on_failure() {{
+{deploy_init}cleanup_on_failure() {{
   rc=$?
   trap - EXIT INT TERM HUP
   if [ "$rc" -ne 0 ]; then
-    sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
+    if [ -n "$deploy_owned" ]; then
+      sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
+    fi
   fi
   exit "$rc"
 }}
@@ -2743,13 +2744,15 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
     };
     // WO-317: reject a malformed token before building either path.
     let remote_receipts = remote_receipts_path(&run_token)?;
-    // WO-317: retain the local PID on the transient directory while reusing the receipt token.
-    let deploy_id = format!("{run_id}-{run_token}");
+    // WO-222@v2: keep deployment paths independent of the receipt and lane paths.
+    let deploy_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
     // Resolve delivery before choosing the lane base; streamed
     // modes keep runtime control files in /dev/shm so /tmp can be absent.
     let remote_bulwark = deploy::resolve_remote_bulwark(target, deploy_mode, &deploy_id)?;
+    // WO-317: retain the local PID on the transient directory while reusing the receipt token.
+    // WO-222@v2: the lane name no longer derives from the deploy directory.
     let remote_dir = format!(
-        "{}/bulwark-remote-{deploy_id}",
+        "{}/bulwark-remote-{run_id}-{run_token}",
         remote_bulwark.run_dir_base()
     );
     let prompt_lane = format!("{remote_dir}/prompts");
@@ -2768,6 +2771,13 @@ fn cmd_ssh(args: SshArgs) -> Result<i32> {
         .collect::<Vec<_>>()
         .join(" ");
 
+    // WO-222@v2: check the parent without disclosing or changing the lane reservation.
+    run_remote_quiet(
+        target,
+        &deploy::remote_parent_check(remote_bulwark.run_dir_base()),
+        None,
+    )
+    .context("check remote run directory parent")?;
     // WO-153@v1: reserve the unpredictable run path exactly once as the SSH
     // login user, before optional material placement can create descendants.
     run_remote_quiet(target, &build_remote_run_dir_command(&remote_dir), None)
@@ -3022,7 +3032,10 @@ fn cmd_ssh_hardened(
     // call it), then PREFLIGHT: the remote kernel must support Landlock, or
     // `--hardened` would silently degrade. Fail BEFORE launching the agent.
     let run_id = std::process::id();
-    let deploy_id = format!("{run_id}-{}", rand_token());
+    // WO-222@v2: allocate an independent deployment directory name.
+    let deploy_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
+    // WO-222@v2: reserve distinct random material for the hardened run path.
+    let run_dir_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
     let remote_bulwark = deploy::resolve_remote_bulwark(target, deploy_mode, &deploy_id)?;
     let check_script = build_hardened_preflight_script(
         remote_bulwark.plain_invocation(),
@@ -3030,9 +3043,14 @@ fn cmd_ssh_hardened(
         remote_bulwark.cleanup_dir(),
     );
     // WO-332@v1: rewind the same gate for preflight and final launch.
+    // WO-222@v2: keep the staged gate for launch after preflight succeeds.
     let check =
         run_remote_script_status(target, &check_script, remote_bulwark.open_payload()?, false)
             .with_context(|| format!("cannot ssh to {target} for the Landlock preflight"))?;
+    // WO-222@v2: retain the directory refusal diagnosis from streamed staging.
+    if check.code() == Some(73) {
+        anyhow::bail!("remote deploy directory refused on {target}");
+    }
     if !check.success() {
         anyhow::bail!(
             "remote {target} does not support Landlock (needs Linux 5.13+); \
@@ -3040,8 +3058,9 @@ fn cmd_ssh_hardened(
         );
     }
 
+    // WO-222@v2: disclose the hardened run path only in the script that reserves it.
     let remote_dir = format!(
-        "{}/bulwark-remote-{deploy_id}",
+        "{}/bulwark-remote-{run_dir_id}",
         remote_bulwark.run_dir_base()
     );
     let allow_args = allow
@@ -3056,10 +3075,10 @@ fn cmd_ssh_hardened(
         .join(" ");
     let run_args = hardened_remote_args(&allow_args, state, no_base_set);
 
+    // WO-222@v2: launch using the directory already populated by preflight.
     let remote_script = build_hardened_gate_script(
         &remote_dir,
         remote_bulwark.gate_invocation(),
-        remote_bulwark.prelude(),
         remote_bulwark.cleanup_dir(),
         &run_args,
         &agent,
@@ -3076,7 +3095,8 @@ fn cmd_ssh_hardened(
         target,
         &remote_script,
         // WO-332@v1: stream the open payload without a local download path.
-        remote_bulwark.open_payload()?,
+        // WO-222@v2: use the existing staged gate and preserve the rung's tty policy.
+        None,
         !remote_bulwark.needs_binary_stdin(),
     )?;
 
@@ -7210,7 +7230,6 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             "/tmp/d",
             "sudo /usr/local/bin/bulwark",
             None,
-            None,
             &hardened_remote_args("--allow '/x'", Some(state), false),
             "'agent'",
             false,
@@ -7235,6 +7254,7 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
         assert!(snip.contains("exit 73"), "must bail on range exhaustion");
     }
 
+    // WO-222@v2: pin exclusive reservation before hardened cleanup.
     #[test]
     fn hardened_gate_script_has_no_consent_machinery() {
         // WO-25: the hardened remote script must NOT carry FIFOs, --consent remote,
@@ -7243,22 +7263,22 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             "/tmp/bulwark-remote-7",
             "sudo /usr/local/bin/bulwark",
             None,
-            None,
             &hardened_remote_args("--allow '/var/log/**'", None, false),
             "'claude'",
             false,
         );
-        let expected = "set -e\n\
-cleanup() {\n  \
+        // WO-222@v2: the private exclusive mkdir must precede the cleanup trap.
+        let create = deploy::remote_dir_create("/tmp/bulwark-remote-7");
+        let expected = format!("set -e\n{create}\n\
+cleanup() {{\n  \
 rc=$?\n  \
 trap - EXIT INT TERM HUP\n  \
 sudo -n rm -rf /tmp/bulwark-remote-7 2>/dev/null || rm -rf /tmp/bulwark-remote-7 2>/dev/null || true\n  \
 exit \"$rc\"\n\
-}\n\
+}}\n\
 trap cleanup EXIT INT TERM HUP\n\
-mkdir -p /tmp/bulwark-remote-7\n\
 sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
-";
+");
         assert_eq!(script, expected, "hardened script bytes must not drift");
         assert!(!script.contains("mkfifo"), "hardened: no FIFOs");
         assert!(!script.contains("--consent"), "hardened: no consent mode");
@@ -7266,11 +7286,12 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
     }
 
     // WO-87@v1: prove failed hardened preflight removes its streamed deployment.
+    // WO-222@v2: model the ownership flag set by successful staging.
     #[test]
     fn hardened_preflight_cleans_deploy_dir_only_on_failure() {
         let script = build_hardened_preflight_script(
             "/dev/shm/bulwark-deploy-x/bulwark-loader __memfd-exec bulwark",
-            Some("mkdir -p /dev/shm/bulwark-deploy-x\ncat > /dev/shm/bulwark-deploy-x/bulwark-loader\nchmod 700 /dev/shm/bulwark-deploy-x/bulwark-loader"),
+            Some("mkdir -m 700 /dev/shm/bulwark-deploy-x\ndeploy_owned=1\ncat > /dev/shm/bulwark-deploy-x/bulwark-loader\nchmod 700 /dev/shm/bulwark-deploy-x/bulwark-loader"),
             Some("/dev/shm/bulwark-deploy-x"),
         );
         assert!(script.contains("cleanup_on_failure()"));
@@ -7293,7 +7314,6 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             "/tmp/d",
             "sudo /b",
             None,
-            None,
             &hardened_remote_args("--allow '/x'", None, true),
             "'a'",
             false,
@@ -7305,7 +7325,6 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
         let without = build_hardened_gate_script(
             "/tmp/d",
             "sudo /b",
-            None,
             None,
             &hardened_remote_args("--allow '/x'", None, false),
             "'a'",
@@ -7342,7 +7361,6 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
         let hardened = build_hardened_gate_script(
             "/tmp/d",
             "sudo /b",
-            None,
             None,
             &hardened_remote_args("--allow '/var/log/**'", None, false),
             "'claude'",

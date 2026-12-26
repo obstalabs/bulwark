@@ -257,6 +257,13 @@ trust boundary. `memfd` (the default) runs the gate from memory; `shm`, `scp` an
 `dist` place it at a user-writable path; `never` uses an existing remote binary —
 which is user-writable until you install it.
 
+<!-- WO-222@v2: document private remote staging and refusal conditions. -->
+Each deploy directory and hardened run directory is created exclusively with
+mode `0700`. A directory, file or symbolic link already at the requested path
+causes the launch to fail and is left in place. A group- or world-writable
+staging parent must have its sticky bit set. Capability probes use their own
+random directories, separate from the deployment used to launch the agent.
+
 <!-- WO-272@v1: SSH originally omitted `--receipts`. WO-317 adds persistent remote decision receipts. -->
 When running with consent, `bulwark ssh` writes file decisions to a root-owned
 JSONL file on the remote host at `/var/lib/bulwark/ssh/<run_id>.jsonl`. The

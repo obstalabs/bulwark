@@ -144,3 +144,129 @@ fn ssh_hardened_requires_allow() {
         "must reject --hardened with no --allow; got:\n{err}"
     );
 }
+
+// WO-222@v2: exercise the hardened run directory independently of how the gate is delivered.
+fn hardened_directory_cases(real_ssh: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // WO-222@v2: real launches use the fixture's root-owned installed engine.
+    let _engine = real_ssh.then(common::RootEngine::install);
+    for shape in [
+        "dir",
+        "link",
+        if real_ssh { "none" } else { "unsafe-parent" },
+    ] {
+        let root = scratch("exclusive-hardened");
+        let mut cli = common::remote_directory_fixture(&root, real_ssh);
+        let parent = root.join("parent");
+        if shape == "unsafe-parent" {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o0777)).unwrap();
+        }
+        let out = cli
+            .args([
+                "ssh",
+                TARGET,
+                "--deploy",
+                "never",
+                "--hardened",
+                "--allow",
+                "/usr/**",
+            ])
+            .args(["--state"])
+            .arg(if real_ssh {
+                root.join("state.toml")
+            } else {
+                PathBuf::from("/fixture-state.toml")
+            })
+            .args(["--", "/bin/echo", "hardened-directory-agent"])
+            .env("COLLISION", shape)
+            .env("COLLISION_PATH", "run")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let log = fs::read_to_string(root.join("paths")).unwrap_or_default();
+        let path = std::path::Path::new(log.trim());
+        assert!(path.is_absolute(), "{stderr}");
+        if shape == "none" {
+            assert!(out.status.success(), "{stderr}");
+            assert!(stdout.contains("hardened-directory-agent"), "{stdout}");
+            assert!(fs::symlink_metadata(path).is_err(), "{log}");
+        } else {
+            // WO-222@v2: SSH's PTY can forward remote stderr to local stdout.
+            let combined = format!("{stdout}\n{stderr}");
+            assert!(!out.status.success(), "{combined}");
+            assert!(!combined.contains("hardened-directory-agent"), "{combined}");
+            if shape == "unsafe-parent" {
+                assert!(
+                    combined.contains("writable without sticky bit"),
+                    "{combined}"
+                );
+                assert!(!path.exists(), "{log}");
+            } else {
+                assert!(
+                    combined.contains("could not exclusively create remote dir"),
+                    "{combined}"
+                );
+                common::assert_remote_directory_preserved(path, &parent, shape, real_ssh);
+                if shape == "dir" {
+                    fs::remove_dir_all(path).unwrap();
+                } else {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            assert!(!root.join("attempts").exists(), "{stderr}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+// WO-222@v2: verify hardened refusals on every test host using a scratch parent.
+#[test]
+fn hardened_directory_refusals_without_ssh_or_sudo() {
+    hardened_directory_cases(false);
+}
+
+// WO-222@v2: run the hardened launch after staging and collide at the run reservation.
+#[test]
+fn hardened_run_collision_removes_only_the_staged_deploy() {
+    // WO-222@v2: keep both reservations and the sentinel in a private scratch tree.
+    let root = scratch("hardened-staged-collision");
+    // WO-222@v2: the harmless streamed gate exits successfully during Landlock preflight.
+    let out = common::remote_directory_fixture(&root, false)
+        .args([
+            "ssh",
+            "fixture",
+            "--hardened",
+            "--allow",
+            "/fixture/**",
+            "--deploy",
+            "shm",
+            "--",
+            "true",
+        ])
+        .env("COLLISION", "dir")
+        .env("COLLISION_PATH", "run")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(73), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not exclusively create remote dir")
+    );
+    // WO-222@v2: the collision happens in the second SSH after the deploy directory was staged.
+    let log = fs::read_to_string(root.join("paths")).unwrap();
+    // WO-222@v2: confirm preflight staging was reaped while the run directory survived.
+    let paths: Vec<_> = log.lines().map(std::path::Path::new).collect();
+    assert_eq!(paths.len(), 2, "{log}");
+    assert!(!paths[0].exists(), "{log}");
+    common::assert_remote_directory_preserved(paths[1], &root.join("parent"), "dir", false);
+    assert!(!root.join("attempts").exists(), "{out:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// WO-222@v2: verify ownership and real launch cleanup over SSH.
+#[test]
+#[ignore = "needs root, ssh localhost, sudo and Landlock; VM only"]
+fn hardened_directory_preserves_foreign_entries_and_cleans_up_success() {
+    hardened_directory_cases(true);
+}

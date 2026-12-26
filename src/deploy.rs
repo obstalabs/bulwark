@@ -348,13 +348,70 @@ fn output_reason(out: &std::process::Output) -> String {
     format!("remote exit {:?}", out.status.code())
 }
 
+// WO-222@v2: reject a writable non-sticky parent before placing remote files.
+pub(crate) fn remote_parent_check(parent: &str) -> String {
+    // WO-222@v2: include BSD stat's special bits and reject unrecognized modes.
+    format!(
+        r#"parent_mode=$(stat -Lc %a {parent} 2>/dev/null || stat -Lf %Mp%Lp {parent}) || {{
+  echo "[bulwark] cannot inspect remote directory parent {parent}" >&2
+  exit 73
+}}
+case "$parent_mode" in
+  [1357][0-7][0-7][0-7]) ;;
+  [0145]|[0145][0145]|[0-7][0145][0145]|[0246][0-7][0145][0145]) ;;
+  [2367]|[2367][0-7]|[0-7][2367]|[0-7][2367][0-7]|[0-7][0-7][2367]|[0246][0-7][2367][0-7]|[0246][0-7][0-7][2367])
+    echo "[bulwark] unsafe remote directory parent {parent}: writable without sticky bit" >&2
+    exit 73 ;;
+  *)
+    echo "[bulwark] unsafe remote directory parent {parent}: unexpected stat mode" >&2
+    exit 73 ;;
+esac"#
+    )
+}
+
+// WO-222@v2: reserve a private directory without adopting an existing path.
+pub(crate) fn remote_dir_create(dir: &str) -> String {
+    // WO-222@v2: evaluate the shared parent before attempting the exclusive mkdir.
+    let parent = dir.rsplit_once('/').expect("absolute remote directory").0;
+    format!(
+        r#"{parent_check}
+if ! mkdir -m 700 {dir}; then
+  echo "[bulwark] could not exclusively create remote dir {dir}" >&2
+  exit 73
+fi"#,
+        parent_check = remote_parent_check(parent)
+    )
+}
+
+// WO-75@v1: make remote directory names impractical to predict.
+// WO-222@v2: give each capability probe and deployment independent random material.
+pub(crate) fn remote_dir_token() -> Result<String> {
+    // WO-222@v2: fail closed if the OS cannot supply fresh entropy.
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| anyhow!("cannot generate remote directory token: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+// WO-222@v2: arm streamed deploy cleanup immediately after its exclusive mkdir.
+fn streamed_prelude(dir: &str, executable: &str) -> String {
+    format!(
+        "{}\ndeploy_owned=1\ncat > {executable}\nchmod 700 {executable}",
+        remote_dir_create(dir)
+    )
+}
+
 // WO-87@v1: remove transient deploy artifacts on every shell exit path.
+// WO-222@v2: a probe can remove only a directory created by this script.
 fn cleanup_trap(cleanup_dir: &str) -> String {
     format!(
-        r#"cleanup() {{
+        r#"deploy_owned=
+cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
-  sudo -n rm -rf {cleanup_dir} 2>/dev/null || rm -rf {cleanup_dir} 2>/dev/null || true
+  if [ -n "$deploy_owned" ]; then
+    sudo -n rm -rf {cleanup_dir} 2>/dev/null || rm -rf {cleanup_dir} 2>/dev/null || true
+  fi
   exit "$rc"
 }}
 trap cleanup EXIT INT TERM HUP"#
@@ -386,8 +443,11 @@ fn memfd_probe_script(remote: &RemoteBulwark) -> String {
 
 // WO-90@v1: select memfd only after its full remote path proves viable.
 // WO-332@v1: probe with the same verified file the selected rung will stream.
-fn memfd_supported(target: &str, payload: &GatePayload, deploy_id: &str) -> Result<(), String> {
-    let remote = memfd_remote(None, deploy_id);
+// WO-222@v2: the memfd probe never receives the launch directory name.
+fn memfd_supported(target: &str, payload: &GatePayload) -> Result<(), String> {
+    // WO-222@v2: reserve a separately randomized name in the probe namespace.
+    let probe_id = format!("probe-{}", remote_dir_token().map_err(|e| e.to_string())?);
+    let remote = memfd_remote(None, &probe_id);
     let script = memfd_probe_script(&remote);
     // WO-332@v1: open or rewind the selected file before passing it to SSH.
     match payload.open().and_then(|file| ssh_capture_with_payload(target, &script, file)) {
@@ -401,24 +461,30 @@ fn memfd_supported(target: &str, payload: &GatePayload, deploy_id: &str) -> Resu
 }
 
 // WO-90@v1: test that the shared-memory rung is writable and executable.
-fn shm_probe_script() -> String {
-    let probe_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-probe-$$");
+// WO-222@v2: create the independent shm probe directory before staging anything.
+fn shm_probe_script(probe_id: &str) -> String {
+    // WO-222@v2: keep the probe directory outside the launch namespace.
+    let probe_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-probe-{probe_id}");
     format!(
         r#"set -e
 d="{probe_dir}"
 {cleanup}
-mkdir "$d"
+{create}
+deploy_owned=1
 printf '%s\n' '#!/bin/sh' 'exit 0' > "$d/probe"
 chmod 700 "$d/probe"
 sudo -n "$d/probe"
 "#,
-        cleanup = cleanup_trap("$d")
+        cleanup = cleanup_trap("$d"),
+        create = remote_dir_create(&probe_dir)
     )
 }
 
 // WO-90@v1: reject a shared-memory rung that cannot execute the gate.
 fn shm_supported(target: &str) -> Result<(), String> {
-    match ssh_capture(target, &shm_probe_script()) {
+    // WO-222@v2: generate the shm probe name separately from the deploy ID.
+    let probe_id = remote_dir_token().map_err(|e| e.to_string())?;
+    match ssh_capture(target, &shm_probe_script(&probe_id)) {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
             "{REMOTE_SHM} is not writable and executable for the shm deploy rung (possible noexec mount): {}",
@@ -435,9 +501,14 @@ fn deploy_via_scp(target: &str, deploy_id: &str) -> Result<(String, String)> {
     let local = std::env::current_exe().context("cannot locate local bulwark binary")?;
     let remote_dir = format!("{REMOTE_TMP}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_bin = format!("{remote_dir}/bulwark");
-    let mkdir = ssh_capture(target, &format!("mkdir -p {remote_dir}"))?;
+    // WO-222@v2: SCP must never transfer into an existing or unsafe directory.
+    let mkdir = ssh_capture(target, &remote_dir_create(&remote_dir))?;
     if !mkdir.status.success() {
-        return Err(anyhow!("could not create remote dir {remote_dir}"));
+        // WO-222@v2: surface the named collision or unsafe-parent refusal.
+        return Err(anyhow!(
+            "could not create remote dir {remote_dir}: {}",
+            output_reason(&mkdir)
+        ));
     }
     let status = Command::new("scp")
         .args(SSH_OPTS)
@@ -466,9 +537,10 @@ pub fn dist_fetch_script(version: &str, arch: &str, deploy_id: &str) -> Result<S
     let dir = format!("{REMOTE_TMP}/{DEPLOY_DIR_PREFIX}-{version}-{deploy_id}");
     // The tarball unpacks to a dir named like the asset minus `.tar.gz`.
     let unpacked = asset.trim_end_matches(".tar.gz");
+    // WO-222@v2: reserve the dist directory before fetching or unpacking files.
     Ok(format!(
         r#"set -e
-mkdir -p {dir}
+{create}
 cd {dir}
 curl -fsSL {url} -o bulwark.tar.gz
 curl -fsSL {sha_url} -o bulwark.tar.gz.sha256
@@ -476,7 +548,8 @@ curl -fsSL {sha_url} -o bulwark.tar.gz.sha256
 echo "$(cut -d' ' -f1 bulwark.tar.gz.sha256)  bulwark.tar.gz" | sha256sum -c -
 tar xzf bulwark.tar.gz
 echo {dir}/{unpacked}/bulwark
-"#
+"#,
+        create = remote_dir_create(&dir)
     ))
 }
 
@@ -791,8 +864,8 @@ fn streamable_gate(platform: &RemotePlatform) -> Result<GatePayload> {
 fn memfd_remote(payload: Option<GatePayload>, deploy_id: &str) -> RemoteBulwark {
     let remote_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_loader = format!("{remote_dir}/bulwark-loader");
-    let prelude =
-        format!("mkdir -p {remote_dir}\ncat > {remote_loader}\nchmod 700 {remote_loader}");
+    // WO-222@v2: reserve the loader directory before accepting the payload.
+    let prelude = streamed_prelude(&remote_dir, &remote_loader);
     // No remote Python/runtime dependency; the streamed static gate
     // becomes the tiny loader that copies itself into memfd and fexecve's it.
     let plain_invocation = memfd_exec_invocation(&remote_loader);
@@ -814,7 +887,8 @@ fn memfd_remote(payload: Option<GatePayload>, deploy_id: &str) -> RemoteBulwark 
 fn shm_remote(payload: GatePayload, deploy_id: &str) -> RemoteBulwark {
     let remote_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_bin = format!("{remote_dir}/bulwark");
-    let prelude = format!("mkdir -p {remote_dir}\ncat > {remote_bin}\nchmod 700 {remote_bin}");
+    // WO-222@v2: reserve the gate directory before accepting the payload.
+    let prelude = streamed_prelude(&remote_dir, &remote_bin);
     RemoteBulwark {
         source: DeploySource::Shm,
         plain_invocation: remote_bin.clone(),
@@ -871,7 +945,8 @@ pub fn resolve_remote_bulwark(
         DeployMode::Memfd => {
             // WO-332@v1: resolve one payload for this explicit rung.
             let payload = streamable_gate(&platform)?;
-            if let Err(reason) = memfd_supported(target, &payload, deploy_id) {
+            // WO-222@v2: the capability probe does not receive the deploy ID.
+            if let Err(reason) = memfd_supported(target, &payload) {
                 return Err(anyhow!(
                     "--deploy memfd requested but {target} cannot run the dependency-free memfd/fexecve loader: {reason}"
                 ));
@@ -918,7 +993,8 @@ pub fn resolve_remote_bulwark(
             let payload = streamable_gate(&platform);
             check_download_stop()?;
             match payload {
-                Ok(ref artifact) => match memfd_supported(target, artifact, deploy_id) {
+                // WO-222@v2: keep the automatic probe independent of the launch name.
+                Ok(ref artifact) => match memfd_supported(target, artifact) {
                     Ok(()) => {
                         eprintln!("[bulwark] deploy rung: memfd on {target}");
                         // WO-332@v1: move the probed payload into the selected plan.
@@ -972,6 +1048,137 @@ pub fn resolve_remote_bulwark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // WO-222@v2: exercise native stat and force the BSD fallback on every test host.
+    #[test]
+    fn remote_parent_check_accepts_only_safe_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // WO-222@v2: isolate mode changes from shared temporary directories.
+        let parent = crate::test_scratch_dir("remote-parent");
+        // WO-222@v2: check the generated shell against the scratch directory.
+        let check = remote_parent_check(".");
+        for (mode, bsd_mode, accepted) in [
+            (0o1777, "1777", true),
+            (0o0755, "0755", true),
+            (0o0777, "0777", false),
+            (0o0775, "0775", false),
+        ] {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+            // WO-222@v2: model BSD stat's permission-only and combined formats.
+            let bsd_stat = format!(
+                "stat() {{ case \"$2\" in %Lp) printf '%s\\n' '{:03o}';; %Mp%Lp) printf '%s\\n' '{bsd_mode}';; *) return 1;; esac; }}\n",
+                mode & 0o777
+            );
+            for setup in ["", &bsd_stat] {
+                // WO-222@v2: check the exit status and the named parent diagnostic.
+                let output = Command::new("/bin/sh")
+                    .args(["-c", &format!("{setup}{check}")])
+                    .current_dir(&parent)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(if accepted { 0 } else { 73 }),
+                    "{mode:o}: {output:?}"
+                );
+                if !accepted {
+                    assert!(String::from_utf8_lossy(&output.stderr)
+                        .contains("unsafe remote directory parent ."));
+                }
+            }
+        }
+        for mode in ["", "garbage", "garbage755"] {
+            // WO-222@v2: a successful stat with malformed output must still refuse.
+            let output = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("stat() {{ printf '%s\\n' '{mode}'; }}\n{check}"),
+                ])
+                .current_dir(&parent)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{mode:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("unsafe remote directory parent ."));
+        }
+        fs::remove_dir(parent).unwrap();
+    }
+
+    // WO-222@v2: execute both generated probes with real filesystem operations and a sudo double.
+    #[test]
+    fn streamed_probes_reserve_safe_parents_and_clean_only_owned_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // WO-222@v2: use the memfd plan's real staging and invocation shell.
+        let memfd = memfd_remote(None, "probe42");
+        for (script, path) in [
+            (memfd_probe_script(&memfd), memfd.cleanup_dir().unwrap()),
+            (
+                shm_probe_script("probe42"),
+                "/dev/shm/bulwark-deploy-probe-probe42",
+            ),
+        ] {
+            for case in ["collision", "unsafe-parent", "success", "failed-probe"] {
+                // WO-222@v2: map shared memory to an executable, unprivileged scratch parent.
+                let root = crate::test_scratch_dir("deploy-probe");
+                // WO-222@v2: locate the probe directory after remapping its parent.
+                let dir = root.join(Path::new(path).file_name().unwrap());
+                if case == "collision" {
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(dir.join("sentinel"), "untouched").unwrap();
+                }
+                if case == "unsafe-parent" {
+                    fs::set_permissions(&root, fs::Permissions::from_mode(0o0775)).unwrap();
+                }
+                // WO-222@v2: the streamed loader is a harmless executable standing in for memfd.
+                let payload = root.join("payload");
+                fs::write(&payload, "#!/bin/sh\nexit 0\n").unwrap();
+                // WO-222@v2: run the staged executable and optionally fail after it runs.
+                let sudo = r#"sudo() {
+    shift
+    if [ "$1" = rm ]; then "$@"; return; fi
+    printf 'probe invoked\n'
+    "$@" || return
+    [ "$PROBE_CASE" != failed-probe ] || return 42
+}"#;
+                // WO-222@v2: even an inherited armed flag cannot delete a foreign path.
+                let output = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        &format!("{sudo}\n{}", script.replace(REMOTE_SHM, ".")),
+                    ])
+                    .env("deploy_owned", "1")
+                    .env("PROBE_CASE", case)
+                    .current_dir(&root)
+                    .stdin(fs::File::open(payload).unwrap())
+                    .output()
+                    .unwrap();
+                match case {
+                    "collision" | "unsafe-parent" => {
+                        assert_eq!(output.status.code(), Some(73), "{case}: {output:?}");
+                        assert!(output.stdout.is_empty(), "{case}: {output:?}");
+                        if case == "collision" {
+                            assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"untouched");
+                            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                        } else {
+                            assert!(!dir.exists(), "{case}: {output:?}");
+                        }
+                    }
+                    _ => {
+                        assert_eq!(
+                            output.status.code(),
+                            Some(if case == "success" { 0 } else { 42 }),
+                            "{case}: {output:?}"
+                        );
+                        assert_eq!(output.stdout, b"probe invoked\n");
+                        assert!(!dir.exists(), "{case}: leaked {dir:?}");
+                    }
+                }
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
 
     // WO-311: serialize the tests that read or mutate the process-wide
     // release-base override so the override test cannot race the pinned-URL
@@ -1135,8 +1342,9 @@ mod tests {
     #[test]
     // WO-90@v1: detect a shared-memory mount that cannot execute the gate.
     fn shm_probe_executes_from_dev_shm_to_detect_noexec() {
-        let s = shm_probe_script();
-        assert!(s.contains("/dev/shm/bulwark-deploy-probe-$$"));
+        // WO-222@v2: verify the separately generated probe name is used.
+        let s = shm_probe_script("probe42");
+        assert!(s.contains("/dev/shm/bulwark-deploy-probe-probe42"));
         assert!(s.contains("chmod 700 \"$d/probe\""));
         assert!(s.contains("sudo -n \"$d/probe\""));
         assert!(s.contains("rm -rf $d"));

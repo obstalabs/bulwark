@@ -352,6 +352,226 @@ impl Drop for RootEngine {
     }
 }
 
+// WO-222@v2: keep execution evidence outside the collided directory so cleanup cannot erase it.
+fn remote_directory_canary(parent: &Path) -> String {
+    // WO-222@v2: embed the marker path so the canary works with a different cwd or environment.
+    let marker = parent.join("canary-ran");
+    // WO-222@v2: quote the scratch path for the canary's shell.
+    let marker = marker.to_str().unwrap().replace('\'', "'\\''");
+    format!("#!/bin/sh\nprintf 'started\\n' > '{marker}'\n")
+}
+
+// WO-222@v2: exercise existing-path refusals with inert entries and record every reservation.
+#[allow(dead_code)] // Only the remote deploy and hardened suites need transport fixtures.
+pub fn remote_directory_fixture(root: &Path, real_ssh: bool) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+
+    // WO-222@v2: use an executable scratch parent for simulated shared memory and tmp.
+    let parent = root.join("parent");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+    // WO-222@v2: the link target only holds a sentinel and belongs to the other UID on the VM.
+    let foreign = parent.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("sentinel"), "untouched").unwrap();
+    // WO-222@v2: either remote executable name must leave the same evidence when started.
+    let canary = remote_directory_canary(&parent);
+    for name in ["bulwark", "bulwark-loader"] {
+        // WO-222@v2: install the canary with the same mode as the remote executable.
+        let path = foreign.join(name);
+        fs::write(&path, &canary).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if real_ssh {
+        // WO-222@v2: let the fixture UID traverse the scratch root to its sentinel.
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new("chown")
+            .args(["-R", "nobody"])
+            .arg(&foreign)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // WO-222@v2: supply the same transport interception to VM and unprivileged tests.
+    let ssh = root.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+set -eu
+for command do :; done
+printf '\n--ssh-command--\n%s\n' "$command" >> "$DIR_FIXTURE/commands"
+case "$command" in
+    *__memfd-probe*|*'sudo -n "$d/probe"'*)
+        printf '%s\n' "$command" >> "$DIR_FIXTURE/probes"
+        [ "$REAL_SSH" = yes ] || exit 0
+        PATH=$REAL_PATH exec ssh "$@";;
+esac
+if [ "$REAL_SSH" = no ]; then
+    case "$command" in
+        'uname -s -m') printf 'Linux %s\n' "$(uname -m)"; exit 0;;
+        'command -v bulwark') echo bulwark; exit 0;;
+        # WO-222@v2: resolve consent identities and close auxiliary lanes without a gate.
+        'id -u') echo 1000; exit 0;;
+        *'getent passwd'*) echo 60000; exit 0;;
+        *'stream only the verified existing prompt FIFO'*|*'conv=nocreat'*) exit 0;;
+        *landlock-check*) case "$command" in *bulwark-deploy-*) ;; *) exit 0;; esac;;
+    esac
+    command=$(printf '%s\n' "$command" | sed -E "s@/dev/shm|/tmp@$DIR_FIXTURE/parent@g")
+fi
+# WO-222@v2: capture consent's standalone run reservation as well as scripted mkdir.
+dir=$(printf '%s\n' "$command" | awk '/^if ! mkdir -m 700 / {sub(/;$/, "", $6); print $6; exit} /^mkdir -m 700 / {print $4; exit} /^mkdir -p / {print $3; exit}')
+if [ -n "$dir" ]; then
+    printf '%s\n' "$dir" >> "$DIR_FIXTURE/paths"
+    case "$dir" in
+        */bulwark-deploy-*) kind=deploy;;
+        */bulwark-remote-*) kind=run;;
+        *) exit 92;;
+    esac
+    # WO-222@v2: authorize cleanup only after consent's standalone run reservation succeeds.
+    if [ "$REAL_SSH" = no ] && [ "$COLLISION_PATH" = deploy ] &&
+        [ "$kind" = run ] && [ "$command" = "mkdir -m 700 $dir" ]; then
+        /bin/sh -c "$command"
+        printf '%s\n' "$dir" > "$DIR_FIXTURE/owned-run"
+        exit 0
+    fi
+    if [ "$kind" = "$COLLISION_PATH" ]; then
+        if [ "$REAL_SSH" = yes ]; then
+            create_entry() { runuser -u nobody -- "$@"; }
+        else
+            create_entry() { "$@"; }
+        fi
+        case "$COLLISION" in
+            dir)
+                # WO-222@v2: reproduce a writable directory planted by a foreign UID on the VM.
+                if [ "$REAL_SSH" = yes ]; then
+                    create_entry mkdir -m 777 "$dir"
+                else
+                    create_entry mkdir -m 700 "$dir"
+                fi
+                # WO-222@v2: copy the executable canaries with their modes into the collision.
+                create_entry cp -p "$DIR_FIXTURE/parent/foreign/sentinel" \
+                    "$DIR_FIXTURE/parent/foreign/bulwark" \
+                    "$DIR_FIXTURE/parent/foreign/bulwark-loader" "$dir/";;
+            file)
+                create_entry cp "$DIR_FIXTURE/parent/foreign/sentinel" "$dir";;
+            link)
+                create_entry ln -s "$DIR_FIXTURE/parent/foreign" "$dir";;
+        esac
+    fi
+fi
+if [ "$REAL_SSH" = yes ]; then
+    PATH=$REAL_PATH exec ssh "$@"
+fi
+exec /bin/sh -c "$command"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    // WO-222@v2: record unexpected transfer or privileged execution in fake transports.
+    for name in ["sudo", "scp", "curl"] {
+        let path = root.join(name);
+        if real_ssh {
+            break;
+        }
+        // WO-222@v2: simulate sudo cleanup of exactly the owned run path and log all other calls.
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+# WO-222@v2: refuse to exempt any cleanup that includes a second or foreign path.
+if [ "${0##*/}" = sudo ] && [ "$#" -eq 4 ] &&
+    [ "$1" = -n ] && [ "$2" = rm ] && [ "$3" = -rf ] &&
+    [ -f "$DIR_FIXTURE/owned-run" ] &&
+    [ "$4" = "$(cat "$DIR_FIXTURE/owned-run")" ]; then
+    exec rm -rf -- "$4"
+fi
+printf '%s\n' "$0 $*" >> "$DIR_FIXTURE/attempts"
+exit 99
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // WO-222@v2: a harmless payload suffices when the probe and execution are simulated.
+    let gate = root.join("gate");
+    fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bulwark"));
+    // WO-222@v2: retain the VM harness's SSH and SCP configuration behind the fixture.
+    let real_path = std::env::var("PATH").unwrap();
+    command
+        .env("PATH", format!("{}:{real_path}", root.display()))
+        .env("REAL_PATH", &real_path)
+        .env("REAL_SSH", if real_ssh { "yes" } else { "no" })
+        .env("DIR_FIXTURE", root)
+        .env("COLLISION", "none")
+        .env("COLLISION_PATH", "deploy")
+        .env(
+            "BULWARK_GATE_BINARY",
+            if real_ssh {
+                Path::new(env!("CARGO_BIN_EXE_bulwark"))
+            } else {
+                &gate
+            },
+        );
+    command
+}
+
+// WO-222@v2: verify the refusal preserves the exact fixture shape and contents.
+#[allow(dead_code)] // Only the remote deploy and hardened suites check these fixtures.
+pub fn assert_remote_directory_preserved(path: &Path, parent: &Path, shape: &str, real_ssh: bool) {
+    use std::os::unix::fs::MetadataExt;
+
+    // WO-222@v2: detect execution even when the launch reported a refusal.
+    assert!(
+        !parent.join("canary-ran").exists(),
+        "foreign executable started at {}",
+        path.display()
+    );
+    // WO-222@v2: use symlink metadata so an intact target cannot stand in for a removed link.
+    let metadata = fs::symlink_metadata(path).unwrap();
+    if real_ssh {
+        assert_ne!(metadata.uid(), 0);
+    }
+    // WO-222@v2: check the same planted contents for a directory and a link to it.
+    let directory = match shape {
+        "dir" => {
+            assert!(metadata.is_dir());
+            // WO-222@v2: verify the VM collision covered a foreign writable directory.
+            if real_ssh {
+                assert_eq!(metadata.mode() & 0o777, 0o777);
+            }
+            // WO-222@v2: inspect the directory created at the refused path.
+            path.to_path_buf()
+        }
+        "file" => {
+            // WO-222@v2: a regular-file collision still holds only the sentinel bytes.
+            assert_eq!(fs::read(path).unwrap(), b"untouched");
+            return;
+        }
+        "link" => {
+            assert!(metadata.is_symlink());
+            assert_eq!(fs::read_link(path).unwrap(), parent.join("foreign"));
+            // WO-222@v2: inspect the contents behind the preserved link.
+            parent.join("foreign")
+        }
+        _ => panic!("unexpected fixture shape {shape}"),
+    };
+    // WO-222@v2: require exactly the sentinel and both original executable files.
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
+    assert_eq!(fs::read(directory.join("sentinel")).unwrap(), b"untouched");
+    // WO-222@v2: compare the planted scripts byte for byte.
+    let canary = remote_directory_canary(parent);
+    for name in ["bulwark", "bulwark-loader"] {
+        // WO-222@v2: verify each executable kept its contents, type, and mode.
+        let executable = directory.join(name);
+        // WO-222@v2: reject replacement with a symlink even if it reads the same.
+        let metadata = fs::symlink_metadata(&executable).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o755);
+        assert_eq!(fs::read(executable).unwrap(), canary.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
