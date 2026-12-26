@@ -478,7 +478,42 @@ fn auto_verdict_auto_worker_requires_identity_check() {
     assert_eq!(f.contents("queries"), "identity\npicker\n");
 }
 
+// WO-210@v2: reject an explicit worker uid before hardened dispatch starts SSH.
+#[test]
+fn hardened_rejects_worker_uid_before_ssh() {
+    // WO-210@v2: capture SSH calls in a log unique to this refusal.
+    let f = RemoteFixture::new();
+    // WO-210@v2: pass a valid worker uid so the conflict is the only parse error.
+    let out = f.run(
+        &[
+            "--hardened",
+            "--allow",
+            "/usr/**",
+            "--worker-uid",
+            WORKER_UID,
+        ],
+        &[],
+    );
+    assert!(!f.root.join("ssh.calls").exists(), "refusal started SSH");
+    f.assert_refused(&out, "--worker-uid");
+}
+
+// WO-210@v2: reject automatic uid selection before hardened dispatch starts SSH.
+#[test]
+fn hardened_rejects_auto_worker_uid_before_ssh() {
+    // WO-210@v2: capture SSH calls in a log unique to this refusal.
+    let f = RemoteFixture::new();
+    // WO-210@v2: exercise automatic uid selection without an explicit uid.
+    let out = f.run(
+        &["--hardened", "--allow", "/usr/**", "--auto-worker-uid"],
+        &[],
+    );
+    assert!(!f.root.join("ssh.calls").exists(), "refusal started SSH");
+    f.assert_refused(&out, "--auto-worker-uid");
+}
+
 // WO-110@v4: hardened dispatch stays consent-free and never queries the login uid.
+// WO-210@v2: plain hardened dispatch still reaches the same SSH decoy.
 #[test]
 fn hardened_launch_remains_consent_free() {
     let f = RemoteFixture::new();
@@ -487,6 +522,8 @@ fn hardened_launch_remains_consent_free() {
         &[("FIXTURE_ID_STATUS", "255")],
     );
     f.assert_launched(&out, "default", true);
+    // WO-210@v2: verify the transport log is populated by the passing control.
+    assert!(!f.contents("ssh.calls").is_empty());
     assert!(!f.root.join("queries").exists());
 }
 

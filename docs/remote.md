@@ -227,8 +227,14 @@ same floor as local `bulwark run --hardened`, applied by the remote kernel.
   fails up front with a clear message rather than silently running un-hardened.
 - **Non-interactive.** There is no consent prompt in hardened mode — the floor is
   static at launch. (Use the default `--protect` path when you want a human in the
-  loop.) Over `bulwark ssh`, `--worker-uid` is not applied in hardened mode (a
-  local `bulwark run --hardened` does take it, to drop from root).
+  loop.)
+- <!-- WO-210@v2: document the parse-time conflicts and the remote sudo identity drop. --> **Agent identity.**
+  `bulwark ssh --hardened` refuses `--worker-uid` and
+  `--auto-worker-uid` before connecting (a local `bulwark run --hardened` does
+  take `--worker-uid`, to drop from root). When you log in as a user other than
+  root, the hardened remote agent runs as that user. The remote
+  `bulwark run --hardened` starts under `sudo` and drops to the login user's UID
+  (`SUDO_UID`) before executing the agent.
 
 These are two separate answers, not a combination: `--worker-uid` (gate mode) stops
 the agent from killing the gate, and `--hardened` runs no gate that could die.
