@@ -725,7 +725,11 @@ fn deploy_dist_fetches_and_runs() {
     let dir = scratch("dist");
     let secret = dir.join("secret.env");
     fs::write(&secret, "SECRETVALUE=dist\n").unwrap();
-    let inner = format!("cat {s} 2>&1 || true", s = secret.display());
+    // WO-222@v2: give the refused dispatch an agent-output marker on either stream.
+    let inner = format!(
+        "echo dist-fixture-agent; cat {s} 2>&1 || true",
+        s = secret.display()
+    );
 
     let version = env!("CARGO_PKG_VERSION");
     let (asset, tarball, sha_body) = fake_release_archive(&dir);
@@ -828,8 +832,9 @@ fn deploy_dist_fetches_and_runs() {
         combined.contains("dist-fetch") && combined.contains("checksum or download"),
         "the refusal must name the dist-fetch checksum failure; got:\n{combined}"
     );
+    // WO-222@v2: a checksum refusal must prevent both gate activity and agent output.
     assert!(
-        !combined.contains("[bulwark] deny "),
+        !combined.contains("[bulwark] deny ") && !combined.contains("dist-fixture-agent"),
         "no gate may run after a checksum mismatch; got:\n{combined}"
     );
     // WO-311: both files were downloaded, so the refusal is the CHECKSUM, not a
@@ -1164,7 +1169,8 @@ fn deploy_never_without_binary_errors_clearly() {
         .arg("--state")
         .arg(dir.join("state.toml"))
         .args(["--auto", "deny", "--auto-worker-uid"]) // WO-110@v4: isolate deployment diagnostics.
-        .args(["--", "true"])
+        // WO-222@v2: detect an accidental unprotected launch on either output stream.
+        .args(["--", "/bin/echo", "never-fixture-agent"])
         .output()
         .expect("spawn");
     let combined = format!(
@@ -1175,6 +1181,11 @@ fn deploy_never_without_binary_errors_clearly() {
     assert!(
         combined.contains("no bulwark on") && combined.contains("--deploy never"),
         "never-without-binary should fail clearly; got:\n{combined}"
+    );
+    // WO-222@v2: refusal must propagate failure without producing agent output.
+    assert!(
+        !out.status.success() && !combined.contains("never-fixture-agent"),
+        "{combined}"
     );
 }
 
@@ -1422,7 +1433,8 @@ esac
                 !stream.contains(PLANTED),
                 "streamed an unverified gate from the legacy cache"
             );
-            assert_eq!(stream, GATE.repeat(3));
+            // WO-222@v2: probe and preflight stream once each; launch reuses the staged gate.
+            assert_eq!(stream, GATE.repeat(2));
             assert_eq!(
                 String::from_utf8_lossy(&out.stderr)
                     .matches("BULWARK_GATE_BINARY")
@@ -1448,9 +1460,10 @@ esac
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // WO-222@v2: only the probe and preflight consume the verified payload.
         assert_eq!(
             fs::read_to_string(fixture.0.join("stream")).unwrap(),
-            GATE.repeat(3)
+            GATE.repeat(2)
         );
         assert!(fs::symlink_metadata(fixture.legacy()).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(planted).unwrap(), PLANTED);
@@ -1519,9 +1532,10 @@ esac
         );
         assert!(!String::from_utf8_lossy(&out.stderr).contains("BULWARK_GATE_BINARY"));
         assert!(!fixture.0.join("download-dirs").exists());
+        // WO-222@v2: only the probe and preflight consume the verified payload.
         assert_eq!(
             fs::read_to_string(fixture.0.join("stream")).unwrap(),
-            GATE.repeat(3)
+            GATE.repeat(2)
         );
     }
 
@@ -1562,4 +1576,282 @@ esac
             assert!(!fixture.0.join("stream").exists());
         }
     }
+}
+
+// WO-222@v2: prove the planted executable leaves the marker checked by the refusal tests.
+#[test]
+fn remote_directory_canary_records_execution() {
+    // WO-222@v2: use the fixture's actual planted executable in an isolated scratch tree.
+    let root = scratch("directory-canary");
+    common::remote_directory_fixture(&root, false);
+    // WO-222@v2: require the marker to appear only after starting the canary directly.
+    let marker = root.join("parent/canary-ran");
+    assert!(!marker.exists());
+    assert!(Command::new(root.join("parent/foreign/bulwark"))
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(fs::read(marker).unwrap(), b"started\n");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// WO-222@v2: assert inert path collisions fail before transferring or executing a gate.
+#[test]
+fn deploy_directory_refusals_without_ssh_or_sudo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // WO-222@v2: scp compatibility is deliberately limited to same-architecture Linux.
+    let mut rungs = vec!["memfd", "shm", "dist"];
+    if cfg!(target_os = "linux") {
+        rungs.push("scp");
+    }
+    for rung in rungs {
+        for shape in ["dir", "file", "link", "unsafe-parent"] {
+            let root = scratch("exclusive-deploy");
+            let mut cli = common::remote_directory_fixture(&root, false);
+            let parent = root.join("parent");
+            if shape == "unsafe-parent" {
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o0770)).unwrap();
+            }
+            let out = cli
+                .args([
+                    "ssh",
+                    "fixture",
+                    "--hardened",
+                    "--allow",
+                    "/fixture/**",
+                    "--deploy",
+                    rung,
+                    "--",
+                    "true",
+                ])
+                .env("COLLISION", shape)
+                // WO-222@v2: preflight must initialize ownership before it can clean up.
+                .env("deploy_owned", "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let log = fs::read_to_string(root.join("paths")).unwrap_or_default();
+            let path = Path::new(log.trim());
+            assert_eq!(path.parent(), Some(parent.as_path()), "{rung}: {stderr}");
+            assert!(!out.status.success(), "{rung}: {stderr}");
+            if shape == "unsafe-parent" {
+                assert!(
+                    stderr.contains("writable without sticky bit"),
+                    "{rung}: {stderr}"
+                );
+                assert!(!path.exists(), "{rung}: {stderr}");
+            } else {
+                assert!(
+                    stderr.contains("could not exclusively create remote dir"),
+                    "{rung}: {stderr}"
+                );
+                common::assert_remote_directory_preserved(path, &parent, shape, false);
+            }
+            assert!(!root.join("attempts").exists(), "{rung}: {stderr}");
+            if matches!(rung, "memfd" | "shm") {
+                // WO-222@v2: identify the first SSH command that discloses the deploy name.
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let probe = fs::read_to_string(root.join("probes")).unwrap();
+                assert!(!probe.contains(name));
+                let log = fs::read_to_string(root.join("commands")).unwrap();
+                let first_command = log
+                    .split("\n--ssh-command--\n")
+                    .find(|command| command.contains(name))
+                    .unwrap();
+                assert!(first_command.contains(&format!("mkdir -m 700 /dev/shm/{name};")));
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+// WO-222@v2: exercise the consent path's parent check before the lane directory is reserved.
+#[test]
+fn consent_refuses_an_unsafe_run_parent_before_reservation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // WO-222@v2: an installed engine isolates the run parent from deployment checks.
+    let root = scratch("consent-parent");
+    // WO-222@v2: send the consent commands through a local shell instead of SSH.
+    let mut cli = common::remote_directory_fixture(&root, false);
+    fs::set_permissions(root.join("parent"), fs::Permissions::from_mode(0o0775)).unwrap();
+    // WO-222@v2: a writable non-sticky parent must stop consent before any mkdir.
+    let out = cli
+        .args([
+            "ssh",
+            "fixture",
+            "--deploy",
+            "never",
+            "--auto-worker-uid",
+            "--auto",
+            "deny",
+            "--protect",
+            "/fixture-secret",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("writable without sticky bit"),
+        "{out:?}"
+    );
+    assert!(!root.join("paths").exists(), "{out:?}");
+    assert!(!root.join("attempts").exists(), "{out:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// WO-222@v2: prove consent uses independent names and cannot clean up a collided deploy path.
+#[test]
+fn consent_deploy_collision_preserves_foreign_directory_and_separates_tokens() {
+    // WO-222@v2: record the run and deploy reservations from the same consent launch.
+    let root = scratch("consent-deploy");
+    // WO-222@v2: inherit an armed flag and collide after the run reservation succeeds.
+    let out = common::remote_directory_fixture(&root, false)
+        .args([
+            "ssh",
+            "fixture",
+            "--deploy",
+            "shm",
+            "--auto-worker-uid",
+            "--auto",
+            "deny",
+            "--protect",
+            "/fixture-secret",
+            "--",
+            "true",
+        ])
+        .env("COLLISION", "dir")
+        .env("deploy_owned", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(73), "{out:?}");
+    // WO-222@v2: match the receipt token to the run path and exclude it from the deploy path.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("could not exclusively create remote dir"),
+        "{stderr}"
+    );
+    // WO-222@v2: get the token from the launcher report independently of either mkdir.
+    let receipt_token = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[bulwark] remote receipts (start): "))
+        .and_then(|path| Path::new(path).file_stem())
+        .and_then(|token| token.to_str())
+        .unwrap();
+    // WO-222@v2: require that both reservation commands actually ran.
+    let log = fs::read_to_string(root.join("paths")).unwrap();
+    // WO-222@v2: distinguish the owned run path from the collided deploy path.
+    let paths: Vec<_> = log.lines().map(Path::new).collect();
+    assert_eq!(paths.len(), 2, "{log}");
+    assert!(paths[0].to_str().unwrap().ends_with(receipt_token), "{log}");
+    assert!(!paths[1].to_str().unwrap().contains(receipt_token), "{log}");
+    assert!(!paths[0].exists(), "{log}");
+    common::assert_remote_directory_preserved(paths[1], &root.join("parent"), "dir", false);
+    // WO-222@v2: reject transfer or privileged execution attempts after consent's deploy collision.
+    assert!(!root.join("attempts").exists(), "{out:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// WO-222@v2: check each real deploy rung rejects entries owned by a different UID and cleans up a normal launch.
+#[test]
+#[ignore = "needs root, ssh localhost, sudo, executable /dev/shm and Landlock; VM only"]
+#[allow(clippy::assertions_on_constants)]
+fn deploy_rungs_preserve_foreign_entries_and_clean_up_success() {
+    assert!(
+        cfg!(feature = "fault-injection"),
+        "requires loopback dist releases"
+    );
+    let release_dir = scratch("exclusive-release");
+    let (asset, archive, checksum) = fake_release_archive(&release_dir);
+    let asset_path = format!("/v{}/{asset}", env!("CARGO_PKG_VERSION"));
+    let server = fake_release_server(HashMap::from([
+        (format!("{asset_path}.sha256"), checksum),
+        (asset_path, archive),
+    ]));
+    for rung in ["memfd", "shm", "scp", "dist"] {
+        for shape in ["dir", "link", "none"] {
+            let root = scratch("exclusive-deploy-vm");
+            let out = common::remote_directory_fixture(&root, true)
+                .args([
+                    "ssh",
+                    TARGET,
+                    "--hardened",
+                    "--allow",
+                    "/usr/**",
+                    "--deploy",
+                    rung,
+                    "--allow-user-writable-engine",
+                    "--state",
+                ])
+                .arg(root.join("state.toml"))
+                .args(["--", "/bin/echo", "directory-fixture-agent"])
+                .env("COLLISION", shape)
+                .env(
+                    "BULWARK_TEST_DIST_URL_BASE",
+                    format!("http://127.0.0.1:{}", server.port),
+                )
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let log = fs::read_to_string(root.join("paths")).unwrap_or_default();
+            let paths: Vec<_> = log.lines().map(Path::new).collect();
+            if matches!(rung, "memfd" | "shm") {
+                // WO-222@v2: probe teardown must also leave no temporary directory behind.
+                let probe = fs::read_to_string(root.join("probes")).unwrap();
+                let probe_dir = probe
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("if ! mkdir -m 700 ")?
+                            .strip_suffix("; then")
+                    })
+                    .unwrap();
+                assert!(
+                    fs::symlink_metadata(probe_dir).is_err(),
+                    "{rung}: {probe_dir}"
+                );
+            }
+            if shape == "none" {
+                assert!(out.status.success(), "{rung}: {stderr}");
+                assert!(
+                    stdout.contains("directory-fixture-agent"),
+                    "{rung}: {stdout}"
+                );
+                assert_eq!(paths.len(), 2, "{rung}: {log}");
+                assert!(
+                    paths.iter().all(|path| fs::symlink_metadata(path).is_err()),
+                    "{rung}: {log}"
+                );
+            } else {
+                // WO-222@v2: a remote PTY can send refusal diagnostics on local stdout.
+                let combined = format!("{stdout}\n{stderr}");
+                assert!(!out.status.success(), "{rung}: {combined}");
+                assert!(
+                    combined.contains("could not exclusively create remote dir"),
+                    "{rung}: {combined}"
+                );
+                assert!(
+                    !combined.contains("directory-fixture-agent"),
+                    "{rung}: {combined}"
+                );
+                assert_eq!(paths.len(), 1, "{rung}: {log}");
+                common::assert_remote_directory_preserved(
+                    paths[0],
+                    &root.join("parent"),
+                    shape,
+                    true,
+                );
+                if shape == "dir" {
+                    fs::remove_dir_all(paths[0]).unwrap();
+                } else {
+                    fs::remove_file(paths[0]).unwrap();
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    fs::remove_dir_all(release_dir).unwrap();
 }

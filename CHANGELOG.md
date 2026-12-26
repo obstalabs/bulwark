@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- <!-- WO-222@v2: reserve private remote staging directories. --> `bulwark ssh` refuses pre-existing deploy and hardened run paths and writable staging parents without the sticky bit.
 - <!-- WO-332@v1: secure the local streamed-gate download. --> `bulwark ssh` announces local gate downloads and verifies them in a fresh private directory without reusing a temporary cache.
 - <!-- WO-333@v1: wait for the main SSH result after clean prompt EOF. --> `bulwark ssh` now preserves the agent's exit status when remote cleanup delays the main SSH session after the prompt lane closes cleanly.
 
