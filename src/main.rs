@@ -661,7 +661,8 @@ enum Cmd {
         /// and force the kernel's fail-open-on-death residual. The account must
         /// already exist on the remote host. For consent, `--auto` included, it
         /// must differ from the SSH login user, who owns the consent lanes.
-        #[arg(long = "worker-uid", value_name = "UID")]
+        // WO-210@v2: refuse a worker uid before hardened dispatch can skip it.
+        #[arg(long = "worker-uid", value_name = "UID", conflicts_with = "hardened")]
         worker_uid: Option<u32>,
 
         // WO-50: anonymous auto-picked worker uid.
@@ -669,7 +670,8 @@ enum Cmd {
         /// bulwark picks on the remote (no account is created — zero setup, nothing
         /// to tear down). Same protection as `--worker-uid` without a pre-existing
         /// account. Mutually exclusive with `--worker-uid`.
-        #[arg(long = "auto-worker-uid", conflicts_with = "worker_uid")]
+        // WO-210@v2: refuse automatic uid selection on the hardened path.
+        #[arg(long = "auto-worker-uid", conflicts_with_all = ["worker_uid", "hardened"])]
         auto_worker_uid: bool,
 
         // WO-149@v1: let root integration dispatches isolate remote integrity state.

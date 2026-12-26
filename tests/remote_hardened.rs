@@ -37,6 +37,9 @@ fn scratch(tag: &str) -> PathBuf {
 
 const TARGET: &str = "nullbot@localhost";
 
+// WO-210@v2: serialize the VM tests that install the engine at the same path.
+static ENGINE_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // WO-25@v1: prove the remote Landlock floor rejects reads outside explicit grants.
 /// `bulwark ssh --hardened --allow <dir>/**`: the remote agent reads files inside
 /// the grant, but a read of `/etc/shadow` (outside the floor) is denied by the
@@ -44,6 +47,9 @@ const TARGET: &str = "nullbot@localhost";
 #[test]
 #[ignore = "needs ssh localhost + sudo + Landlock (5.13+); VM only"]
 fn ssh_hardened_allows_grant_denies_outside() {
+    // WO-210@v2: hold the install lock until the engine fixture removes its binary.
+    // WO-210@v2: a panic in the other test must not fail this one through poisoning.
+    let _install = ENGINE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     // WO-153@v1: stream the binary under test, not an installed remote copy.
     // WO-311: superseded: the fixture installs the binary under test, so nothing is
     // streamed and no stale copy is reached.
@@ -92,6 +98,52 @@ fn ssh_hardened_allows_grant_denies_outside() {
         !combined.contains("root:") && combined.contains("OUT=["),
         "the Landlock floor must deny /etc/shadow over ssh; got:\n{combined}"
     );
+}
+
+// WO-210@v2: verify that the hardened remote agent runs as the SSH login user.
+#[test]
+#[ignore = "needs ssh localhost + sudo + Landlock (5.13+); root VM only"]
+fn ssh_hardened_agent_runs_as_login_uid() {
+    // WO-210@v2: use the pre-sudo login UID on this VM as the expected identity.
+    let login = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", TARGET, "id -u"])
+        .output()
+        .expect("query SSH login uid");
+    assert!(login.status.success(), "SSH login probe failed: {login:?}");
+    // WO-210@v2: require a non-root login so a failed drop cannot pass.
+    let login_uid: u32 = std::str::from_utf8(&login.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("SSH login uid");
+    assert_ne!(login_uid, 0, "fixture requires a non-root SSH login");
+
+    // WO-210@v2: share the production engine path with the Landlock read test.
+    let _install = ENGINE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    // WO-210@v2: exercise the built binary through the production sudo path.
+    let _engine = common::RootEngine::install();
+    // WO-210@v2: isolate the hardened run's integrity state.
+    let state = scratch("hardened-login-uid").join("state.toml");
+    // WO-210@v2: read the effective UID from the hardened agent itself.
+    let out = Command::new(bin())
+        .args(["ssh", TARGET, "--deploy", "never", "--hardened", "--allow"])
+        .arg("/usr/bin/id")
+        .arg("--state")
+        .arg(state)
+        .args(["--", "id", "-u"])
+        .output()
+        .expect("run id -u under remote hardened mode");
+    assert!(out.status.success(), "hardened remote run failed: {out:?}");
+    // WO-210@v2: compare the agent's UID rather than its environment or account name.
+    // WO-210@v2: the PTY stream carries launch banners, so the agent's answer is
+    // the one line made only of digits; any other count is a failure.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let uids: Vec<&str> = stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    assert_eq!(uids, [login_uid.to_string()], "stdout:\n{stdout}");
 }
 
 // WO-25@v1: prove the remote Landlock floor rejects reads outside explicit grants.
@@ -150,6 +202,8 @@ fn hardened_directory_cases(real_ssh: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     // WO-222@v2: real launches use the fixture's root-owned installed engine.
+    // WO-210@v2: they share that install path, so they take the same lock.
+    let _install = real_ssh.then(|| ENGINE_INSTALL.lock().unwrap_or_else(|e| e.into_inner()));
     let _engine = real_ssh.then(common::RootEngine::install);
     for shape in [
         "dir",
