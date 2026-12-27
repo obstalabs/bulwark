@@ -517,19 +517,40 @@ fn stopped_prompt_reader_never_blocks_remote_decisions() {
 // WO-258@v1: without the waiver, the remote gate must refuse, and the
 // refusal must surface locally as a non-zero exit + stderr — never a silent
 // timeout that a stuck prompt reader would hide.
+// WO-280@v2: the reader may start beside the gate. Ownership refusal prevents
+// the agent from running or generating a consent prompt and must clean up both lanes.
 #[test]
 #[ignore = "requires Linux + root for fanotify"]
+// WO-280: prove the outcomes of ownership refusal after lane startup.
 fn remote_gate_without_waiver_refuses_fail_closed() {
     // WO-311: a worker-owned engine copy so the root-launch ownership guard
     // refuses it — this test's subject IS the no-waiver refusal.
     let fixture = RemoteLaneFixture::new_user_writable_engine();
+    // WO-280@v2: publish evidence on entry, before the agent can wait or exit.
+    // WO-280: make the marker independent of the stopped-reader test's trigger.
+    fixture.script(
+        "lane-agent",
+        "#!/bin/sh\nprintf '%s\\n' started > \"$FIXTURE_ROOT/evidence/agent-started\"\n",
+    );
+    // WO-280@v2: drain the prompt lane so unexpected requests can reach stderr.
+    // WO-280: use a live reader for the local prompt assertion.
+    fixture.script("cat", "#!/bin/sh\nexec /bin/cat \"$@\"\n");
+    // WO-280: launch the refusal case with the instrumented fixture commands.
     let mut cli = fixture.spawn(false);
 
-    // The gate refuses before opening the prompt FIFO, so it exits non-zero and
-    // the prompt-reader fixture never publishes its pid.
+    // WO-280@v2: bound the refusal and check agent entry before the exit status.
+    // WO-280: retain the startup deadline for the launcher and its stderr.
     let status = cli.wait(STARTUP_BOUND);
     assert!(
-        !status.success(),
+        !fixture
+            .root
+            .join("evidence/agent-started")
+            .try_exists()
+            .expect("check agent entry marker"),
+        "the agent started despite the expected ownership refusal"
+    );
+    assert!(
+        status.code().is_some_and(|code| code != 0),
         "remote gate without the waiver must refuse"
     );
 
@@ -538,9 +559,26 @@ fn remote_gate_without_waiver_refuses_fail_closed() {
         stderr.contains("refusing to run as root"),
         "the remote refusal must reach the local stderr:\n{stderr}"
     );
+    // WO-280@v2: check the rendered local consent message even in auto-deny mode.
+    // WO-280: catch any consent request shown to the operator.
     assert!(
-        !fixture.root.join("prompt-reader.pid").exists(),
-        "no prompt reader may start when the remote gate refuses"
+        !stderr.contains("[bulwark] consent needed on "),
+        "the gate refusal must leave local stderr free of consent prompts:\n{stderr}"
+    );
+
+    // WO-280@v2: use the actual FIFO path to find either control process, even
+    // if it was killed before it could open the FIFO or publish a PID.
+    // WO-280: require lane creation evidence before checking cleanup.
+    let lanes = fs::read_to_string(fixture.root.join("lanes")).expect("read created lane paths");
+    // WO-280: recover the run directory from the recorded prompt FIFO.
+    let remote_dir = Path::new(lanes.lines().next().expect("recorded prompt lane"))
+        .parent()
+        .expect("prompt lane parent");
+    wait_for_remote_process_release(remote_dir, LANE_PROCESS_EXIT_BOUND);
+    assert!(
+        !remote_dir.try_exists().expect("check remote run directory"),
+        "remote run directory survived ownership refusal: {}",
+        remote_dir.display()
     );
 }
 
