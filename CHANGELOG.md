@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- <!-- WO-341@v1: keep object baselines across runs on other paths. --> Running Bulwark on other protected files no longer makes it forget an earlier one, so a replaced file is still reported the next time you protect it. Up to 65536 paths are remembered; new paths beyond that are left out, and each start says how many. `bulwark reset` now clears the list, even when no taint is set.
 - <!-- WO-340@v2: identify the gate download source without exposing credentials. --> The static gate download notice shows the source host or indicates a local file and omits any URL credentials.
 - <!-- WO-334@v1: catch two more default enforcement startup failures. --> On Linux, `bulwark doctor` now checks for readable `cgroup.procs` and `cgroup.events` and verifies the gate's OOM protection, which can require `CAP_SYS_RESOURCE`.
 

@@ -357,6 +357,102 @@ fn object_identity_drift_taints() {
     );
 }
 
+// WO-341@v1: a run on another file must not make Bulwark forget an earlier one.
+#[test]
+#[ignore = "needs root (fanotify); run under sudo on Linux"]
+fn replaced_file_taints_after_a_run_on_another_file() {
+    // WO-341@v1: run this scenario only inside the bounded private namespaces.
+    isolate!(replaced_file_taints_after_a_run_on_another_file);
+    let dir = scratch("remembered");
+    // WO-341@v1: both protected files live on the private tmpfs, never the root filesystem.
+    let protected = protected_fs("protected");
+    let x = protected.join("x.env");
+    let y = protected.join("y.env");
+    let state = dir.join("state.toml");
+    fs::write(&x, "X=1\n").unwrap();
+    fs::write(&y, "Y=1\n").unwrap();
+
+    // WO-341@v1: one run protects x, the next one only y.
+    for secret in [&x, &y] {
+        let stderr = run_gate(secret, &state, &["true"]);
+        assert!(!stderr.contains(TAINT_MARK), "stderr:\n{stderr}");
+    }
+
+    // WO-341@v1: rename a new file over x, so its inode is certain to differ.
+    let replacement = x.with_file_name("x.env.new");
+    fs::write(&replacement, "X=2\n").unwrap();
+    fs::rename(&replacement, &x).unwrap();
+
+    let drifted = run_gate(&x, &state, &["true"]);
+    assert!(
+        drifted.contains(TAINT_MARK) && drifted.contains("object-identity drift"),
+        "a replaced file must taint after a run on another file; stderr:\n{drifted}"
+    );
+}
+
+// WO-341@v1: the unit tests use a tiny limit, so only the real binary shows the shipped one.
+#[test]
+#[ignore = "needs root (fanotify); run under sudo on Linux"]
+fn full_remembered_list_is_announced_without_taint() {
+    // WO-341@v1: run this scenario only inside the bounded private namespaces.
+    isolate!(full_remembered_list_is_announced_without_taint);
+    let dir = scratch("limit");
+    // WO-341@v1: the gated file lives on the private tmpfs, never the root filesystem.
+    let secret = protected_fs("protected").join("secret.env");
+    fs::write(&secret, "SECRET=1\n").unwrap();
+
+    // WO-341@v1: a fresh state file per run, so none inherits what another remembered.
+    let timed_run = |remembered: usize| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let state = dir.join(format!("state-{remembered}.toml"));
+        // WO-341@v1: absent paths in the private workspace fill the list without real files.
+        let objects = (0..remembered)
+            .map(|n| format!("{{ path = \"/dev/shm/gone/{n}\", dev = 1, ino = 1 }},\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let body = format!(
+            "generation = 1\nclean_shutdown = true\nliveness = \"records\"\n\
+             objects = [\n{objects}]\n"
+        );
+        // WO-341@v1: the gate keeps its state private, so this file is created 0600 as well.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&state)
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let started = Instant::now();
+        let stderr = run_gate(&secret, &state, &["true"]);
+        let took_ms = started.elapsed().as_millis();
+        assert!(
+            !stderr.contains(TAINT_MARK),
+            "{remembered} remembered paths must not taint; stderr:\n{stderr}"
+        );
+        (stderr, took_ms)
+    };
+
+    // WO-341@v1: print what a long list costs at start; no bound would hold on every machine.
+    let (_, empty_ms) = timed_run(0);
+    let (full, full_ms) = timed_run(65536);
+    let (one_below, one_below_ms) = timed_run(65535);
+    eprintln!("start timing: empty={empty_ms}ms full={full_ms}ms one_below={one_below_ms}ms");
+
+    // WO-341@v1: the new path does not fit a full list; a lost notice or another limit fails here.
+    assert_eq!(full.matches("not remembered").count(), 1, "stderr:\n{full}");
+    assert!(
+        full.contains(" 1 protected path(s) not remembered (limit 65536)"),
+        "the notice must name the count and the limit; stderr:\n{full}"
+    );
+    // WO-341@v1: one path fewer leaves room for the new one, so there is nothing to announce.
+    assert!(
+        !one_below.contains("not remembered"),
+        "a path that still fits must not be announced; stderr:\n{one_below}"
+    );
+}
+
 // WO-13@v1: a taint writes an audit receipt with source "integrity".
 // WO-328@v2: reach worker readiness before deliberately abandoning the record.
 #[test]
