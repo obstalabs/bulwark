@@ -533,8 +533,9 @@ enum Cmd {
     /// Clear the integrity taint marker after an unclean restart or object
     /// drift, once you have reviewed the audit event. This is the
     /// explicit operator acknowledgement: a tainted gate keeps re-prompting (or
-    /// denying) until you run this. Narrow by design — it clears only the taint
-    /// marker, nothing else.
+    // WO-341@v1: the help says that reset also forgets the remembered files.
+    /// denying) until you run this. It also clears the list of protected files
+    /// remembered between runs, whether or not a taint is set.
     Reset {
         /// Path to the integrity state file. Defaults to
         /// `/var/lib/bulwark/state.toml`.
@@ -5156,6 +5157,7 @@ fn protected_object_ids(mark_paths: &[PathBuf]) -> Vec<integrity::ObjId> {
 
 // WO-13@v1: clear persistent integrity taint only through the explicit command.
 /// `bulwark reset`: clear the integrity taint marker after operator review.
+// WO-341@v1: the remembered file list goes too, so say that when there was no taint.
 fn cmd_reset(state: Option<&Path>) -> Result<()> {
     let state_path = state
         .map(Path::to_path_buf)
@@ -5166,7 +5168,8 @@ fn cmd_reset(state: Option<&Path>) -> Result<()> {
             println!("[bulwark] integrity taint cleared (was: {reason})");
         }
         None => {
-            println!("[bulwark] no integrity taint set; nothing to clear");
+            // WO-341@v1: the list was still cleared, so "nothing to clear" would be false.
+            println!("[bulwark] no integrity taint set; cleared the remembered protected files");
         }
     }
     Ok(())

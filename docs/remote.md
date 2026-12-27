@@ -406,6 +406,13 @@ finished production trust channel:
   launch is refused and the state is tainted if the records directory cannot
   be checked. After review, `bulwark reset` clears the taint, removes abandoned
   records, and preserves the records of live runs.
+  <!-- WO-341@v1: say what the host remembers between runs, the limit and what clears it. -->
+  Between runs the host remembers the identity of protected objects by path, up
+  to 65536 paths. At the limit, remembered paths are still compared and renewed,
+  but new ones are not remembered: each start says on stderr how many, and a swap
+  of those files between runs is not noticed. `bulwark reset` clears the list,
+  with or without a taint; a reset while a run is live may leave that run's paths
+  out of it.
 
 <!-- WO-110: state the shipped refusal without claiming a privileged FIFO proof. -->
 <!-- WO-114: the refusal covers --auto. -->

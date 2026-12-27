@@ -208,9 +208,12 @@ or one JSON object with counts and per-decision records.
 <!-- WO-328@v2: describe what reset acknowledges and which records it removes. -->
 After reviewing the integrity audit event, acknowledge the taint and remove any
 abandoned run records. Live runs keep their records.
+<!-- WO-341@v1: reset also forgets the protected files remembered between runs. -->
+It also clears the list of protected files remembered between runs, whether or
+not a taint is set.
 
 **Exit codes:**
-- 0: taint cleared (or nothing to clear)
+- 0: remembered files cleared, and the taint if one was set
 - 1: state file could not be written
 
 ### bulwark base-set

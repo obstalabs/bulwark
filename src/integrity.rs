@@ -47,6 +47,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// WO-341@v1: index the remembered paths, so a long list is not searched once per path.
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,6 +61,43 @@ pub const DEFAULT_STATE_PATH: &str = "/var/lib/bulwark/state.toml";
 
 // WO-151@v1: produce numeric, process-monotonic suffixes for evidence and temp files.
 static STATE_FILE_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+
+// WO-341@v1: the list now grows across runs, so the number of remembered paths needs a bound.
+const MAX_REMEMBERED_OBJECTS: usize = 65536;
+
+// WO-341@v1: a full list keeps what it has; returns how many new paths it could not take.
+fn remember_objects(objects: &mut Vec<ObjId>, current: &[ObjId], limit: usize) -> usize {
+    // WO-341@v1: renew the first entry of a path, the one `evaluate` compares.
+    let mut index = HashMap::new();
+    for (at, known) in objects.iter().enumerate() {
+        index.entry(known.path.clone()).or_insert(at);
+    }
+    // WO-341@v1: count each left-out path once, however often this run names it.
+    let mut left_out = HashSet::new();
+    for now in current {
+        // WO-341@v1: a remembered path is renewed even when the list is full.
+        if let Some(&at) = index.get(&now.path) {
+            objects[at] = now.clone();
+        } else if objects.len() < limit {
+            index.insert(now.path.clone(), objects.len());
+            objects.push(now.clone());
+        } else {
+            left_out.insert(now.path.as_str());
+        }
+    }
+    left_out.len()
+}
+
+// WO-341@v1: a path left out must be said out loud, since its swap will pass unseen.
+fn left_out_notice(left_out: usize, limit: usize) -> Option<String> {
+    (left_out > 0).then(|| {
+        format!(
+            "[bulwark] integrity: {left_out} protected path(s) not remembered (limit {limit}); \
+             a swap of those files between runs will not be noticed; \
+             `bulwark reset` clears the list"
+        )
+    })
+}
 
 /// Identity of one protected object at decision time. The pair `(dev, ino)` is
 /// the same identity the gate decides by; `path` is how the object was named so
@@ -661,7 +701,13 @@ impl Store {
     /// this run's context. If the run is tainted, the reason is made sticky so it
     /// survives until `bulwark reset`.
     // WO-328@v2: record the liveness protocol and carry forward a prior taint.
-    fn begin_run(&mut self, ctx: &RunContext, integrity: &Integrity) -> Result<()> {
+    // WO-341@v1: take the list limit and return how many paths it left out.
+    fn begin_run(
+        &mut self,
+        ctx: &RunContext,
+        integrity: &Integrity,
+        limit: usize,
+    ) -> Result<usize> {
         let generation = self
             .state
             .as_ref()
@@ -689,16 +735,27 @@ impl Store {
                 None => policies.push(now.clone()),
             }
         }
+        // WO-341@v1: merge by path, so a run on other objects cannot erase a baseline.
+        let mut objects = self
+            .state
+            .as_ref()
+            .map(|s| s.objects.clone())
+            .unwrap_or_default();
+        // WO-341@v1: the merge is bounded and reports what it could not take.
+        let left_out = remember_objects(&mut objects, &ctx.objects, limit);
         self.state = Some(State {
             generation,
             clean_shutdown: false,
             // WO-328@v2: new states use advisory locks as proof of liveness.
             liveness: Some(Liveness::Records),
             policies,
-            objects: ctx.objects.clone(),
+            // WO-341@v1: persist the merged list, not only this run's objects.
+            objects,
             tainted,
         });
-        self.save()
+        // WO-341@v1: the count is only meaningful once the list is on disk.
+        self.save()?;
+        Ok(left_out)
     }
 
     // WO-13@v1: mark only normally completed supervision as clean shutdown.
@@ -718,8 +775,11 @@ impl Store {
 
     // WO-13@v1: clear only the acknowledged taint while retaining the baseline.
     // WO-328@v2: acknowledge dead records and keep the legacy marker false during live runs.
+    // WO-341@v1: also drop every remembered path, tainted or not; policy records stay.
     fn clear(&mut self, no_live_records: bool) -> Result<()> {
         if let Some(s) = self.state.as_mut() {
+            // WO-341@v1: the next runs fill the list afresh.
+            s.objects.clear();
             s.tainted = None;
             s.clean_shutdown = no_live_records;
         }
@@ -790,7 +850,7 @@ fn sidecar_name(name: &std::ffi::OsStr, suffix: &str) -> CString {
     CString::new(sidecar.as_bytes()).expect("validated state basename")
 }
 
-// WO-328@v2: trust only regular files owned by the supervisor and safe from group/other writes.
+// WO-328@v2: trust only regular files owned by the supervisor and closed to group and others.
 fn open_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> Result<File> {
     // WO-328@v2: reject a symlink and avoid blocking on an unexpected special file.
     let fd = unsafe {
@@ -806,7 +866,7 @@ fn open_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> Result<File> {
     }
     // WO-328@v2: validate the opened inode before interpreting the flock result.
     let file = unsafe { File::from_raw_fd(fd) };
-    // WO-328@v2: enforce the type, effective owner and write restrictions on the descriptor.
+    // WO-328@v2: enforce the type, effective owner and access restrictions on the descriptor.
     let meta = file.metadata()?;
     // WO-328@v2: any reader can hold a flock; a new file passes, as umask only clears bits of 0600.
     anyhow::ensure!(
@@ -1089,6 +1149,22 @@ impl Run {
         context: &RunContext,
         report: impl FnOnce(&Integrity) -> Result<()>,
     ) -> Result<(Self, Integrity)> {
+        // WO-341@v1: say at every start what a full list left out; it is no taint and no receipt.
+        let (run, verdict, left_out) =
+            Self::start_bounded(path, context, MAX_REMEMBERED_OBJECTS, report)?;
+        if let Some(notice) = left_out_notice(left_out, MAX_REMEMBERED_OBJECTS) {
+            eprintln!("{notice}");
+        }
+        Ok((run, verdict))
+    }
+
+    // WO-341@v1: take the limit as an argument, so tests reach it with a few paths.
+    fn start_bounded(
+        path: &Path,
+        context: &RunContext,
+        limit: usize,
+        report: impl FnOnce(&Integrity) -> Result<()>,
+    ) -> Result<(Self, Integrity, usize)> {
         // WO-328@v2: protect state reads and record probes before evaluating integrity.
         let lock = StateLock::acquire(path)?;
         // WO-328@v2: use the latest baseline after acquiring the lock.
@@ -1105,8 +1181,9 @@ impl Run {
         };
         report(&verdict)?;
         // WO-328@v2: persist taint before removing any evidence of an abandoned run.
-        store
-            .begin_run(context, &verdict)
+        // WO-341@v1: keep the left-out count for the caller to report.
+        let left_out = store
+            .begin_run(context, &verdict, limit)
             .with_context(|| format!("cannot write integrity state {}", path.display()))?;
         for name in &scan.dead {
             records.remove(name)?;
@@ -1120,6 +1197,8 @@ impl Run {
                 record,
             },
             verdict,
+            // WO-341@v1: hand the count to the one place that prints it.
+            left_out,
         ))
     }
 
@@ -1313,7 +1392,10 @@ mod tests {
         assert_eq!(backups.len(), 1, "preserved evidence: {backups:?}");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
         assert!(!path.exists(), "damaged state was not renamed aside");
-        store.begin_run(&current, &verdict).unwrap();
+        // WO-341@v1: these tests keep the shipped list limit.
+        store
+            .begin_run(&current, &verdict, MAX_REMEMBERED_OBJECTS)
+            .unwrap();
         assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
         let replacement = Store::load(&path);
         assert!(matches!(
@@ -1354,7 +1436,10 @@ mod tests {
         assert_eq!(backups.len(), 1, "preserved evidence: {backups:?}");
         assert!(backups[0].is_dir());
         assert!(!path.exists(), "unreadable state was not renamed aside");
-        store.begin_run(&current, &verdict).unwrap();
+        // WO-341@v1: these tests keep the shipped list limit.
+        store
+            .begin_run(&current, &verdict, MAX_REMEMBERED_OBJECTS)
+            .unwrap();
         assert!(backups[0].is_dir());
         let replacement = Store::load(&path);
         assert!(matches!(
@@ -1384,7 +1469,10 @@ mod tests {
         let mut store = Store::load(&path);
         let current = ctx(1, vec![]);
         let verdict = evaluate(store.prior(), &current);
-        store.begin_run(&current, &verdict).unwrap();
+        // WO-341@v1: these tests keep the shipped list limit.
+        store
+            .begin_run(&current, &verdict, MAX_REMEMBERED_OBJECTS)
+            .unwrap();
         let before = std::fs::metadata(&path).unwrap().ino();
         // WO-328@v2: only the compatibility marker changes in this atomic-save assertion.
         store.mark_clean_shutdown(true).unwrap();
@@ -1426,7 +1514,10 @@ mod tests {
         assert_eq!(backups.len(), 1, "preserved evidence: {backups:?}");
         std::fs::set_permissions(&backups[0], std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
-        store.begin_run(&current, &verdict).unwrap();
+        // WO-341@v1: these tests keep the shipped list limit.
+        store
+            .begin_run(&current, &verdict, MAX_REMEMBERED_OBJECTS)
+            .unwrap();
         assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
         let replacement = Store::load(&path);
         assert!(matches!(
@@ -1668,7 +1759,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // WO-328@v2: check that reset during a run keeps the object baseline for later drift.
+    // WO-328@v2: check that reset during a run keeps that run's record and later drift still taints.
     #[test]
     fn clear_then_redrift_retaints() {
         // WO-132@v1: collision-free scratch dir instead of the pid-only name.
@@ -1692,6 +1783,8 @@ mod tests {
         second.finish().unwrap();
 
         // Re-drift again after clearing -> taints again.
+        // WO-341@v1: reset drops the list, so one run has to remember the path again first.
+        assert_eq!(cycle(&path, &c2), Integrity::Clean);
         let c3 = ctx(1, vec![obj("/s", 1, 88)]);
         let s3 = Store::load(&path);
         assert!(matches!(
@@ -1806,6 +1899,180 @@ mod tests {
         reset(&path).unwrap();
         assert_eq!(cycle(&path, &current), Integrity::Clean);
         live.finish().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: a replaced object must still taint after a run on a different path.
+    #[test]
+    fn object_baseline_survives_a_run_on_another_path() {
+        let (dir, path) = scratch_state("wo341a");
+        assert_eq!(
+            cycle(&path, &ctx(1, vec![obj("/x", 1, 10)])),
+            Integrity::Clean
+        );
+        assert_eq!(
+            cycle(&path, &ctx(1, vec![obj("/y", 1, 20)])),
+            Integrity::Clean
+        );
+        assert_eq!(
+            cycle(&path, &ctx(1, vec![obj("/x", 1, 77)])),
+            Integrity::Tainted(TaintReason::ObjectDrift {
+                path: "/x".to_string(),
+                was: (1, 10),
+                now: (1, 77),
+                was_gen: None,
+                now_gen: None,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: a retained path that is absent from this run must not count as drift.
+    #[test]
+    fn retained_object_does_not_taint_a_run_on_another_path() {
+        let (dir, path) = scratch_state("wo341b");
+        let x = ctx(1, vec![obj("/x", 1, 10)]);
+        let y = ctx(1, vec![obj("/y", 1, 20)]);
+        assert_eq!(cycle(&path, &x), Integrity::Clean);
+        assert_eq!(cycle(&path, &y), Integrity::Clean);
+        assert_eq!(cycle(&path, &y), Integrity::Clean);
+        assert_eq!(cycle(&path, &x), Integrity::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: the second of two overlapping starts must keep the first one's baseline.
+    #[test]
+    fn overlapping_runs_keep_both_object_baselines() {
+        let (dir, path) = scratch_state("wo341c");
+        let x = ctx(1, vec![obj("/x", 1, 10)]);
+        let y = ctx(1, vec![obj("/y", 1, 20)]);
+        let (a, first) = Run::start(&path, &x, |_| Ok(())).unwrap();
+        let (b, second) = Run::start(&path, &y, |_| Ok(())).unwrap();
+        assert_eq!(first, Integrity::Clean);
+        assert_eq!(second, Integrity::Clean);
+        a.finish().unwrap();
+        b.finish().unwrap();
+
+        let store = Store::load(&path);
+        let objects = &store.prior().unwrap().objects;
+        assert_eq!(objects.len(), 2);
+        assert!(objects.iter().any(|o| o.path == "/x" && o.ino == 10));
+        assert!(objects.iter().any(|o| o.path == "/y" && o.ino == 20));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: one full run against a small list limit; returns verdict and left-out count.
+    fn cycle_bounded(path: &Path, c: &RunContext, limit: usize) -> (Integrity, usize) {
+        let (run, verdict, left_out) = Run::start_bounded(path, c, limit, |_| Ok(())).unwrap();
+        run.finish().unwrap();
+        (verdict, left_out)
+    }
+
+    // WO-341@v1: read back the remembered paths and inodes, in list order.
+    fn remembered(path: &Path) -> Vec<(String, u64)> {
+        let store = Store::load(path);
+        let objects = &store.prior().unwrap().objects;
+        objects.iter().map(|o| (o.path.clone(), o.ino)).collect()
+    }
+
+    // WO-341@v1: a full list must still compare and renew what it already holds.
+    #[test]
+    fn remembered_path_still_taints_at_the_limit() {
+        let (dir, path) = scratch_state("wo341d");
+        let full = ctx(1, vec![obj("/x", 1, 10), obj("/y", 1, 20)]);
+        assert_eq!(cycle_bounded(&path, &full, 2), (Integrity::Clean, 0));
+        let swapped = ctx(1, vec![obj("/z", 1, 30), obj("/x", 1, 77)]);
+        let (verdict, left_out) = cycle_bounded(&path, &swapped, 2);
+        assert!(matches!(
+            verdict,
+            Integrity::Tainted(TaintReason::ObjectDrift { ref path, .. }) if path == "/x"
+        ));
+        assert_eq!(left_out, 1);
+        assert_eq!(
+            remembered(&path),
+            vec![("/x".to_string(), 77), ("/y".to_string(), 20)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: a path over the limit is no taint, but every start has to report it.
+    #[test]
+    fn new_path_over_the_limit_is_left_out_and_reported() {
+        let (dir, path) = scratch_state("wo341e");
+        let x = ctx(1, vec![obj("/x", 1, 10)]);
+        assert_eq!(cycle_bounded(&path, &x, 1), (Integrity::Clean, 0));
+        // WO-341@v1: a path named twice counts once.
+        let y = ctx(1, vec![obj("/y", 1, 20), obj("/y", 1, 20)]);
+        assert_eq!(cycle_bounded(&path, &y, 1), (Integrity::Clean, 1));
+        // WO-341@v1: the swap of a left-out file passes, and the start says so again.
+        let swapped = ctx(1, vec![obj("/y", 1, 99)]);
+        assert_eq!(cycle_bounded(&path, &swapped, 1), (Integrity::Clean, 1));
+        assert_eq!(remembered(&path), vec![("/x".to_string(), 10)]);
+        assert!(Store::load(&path).taint_reason().is_none());
+
+        assert_eq!(left_out_notice(0, 1), None);
+        let notice = left_out_notice(1, 1).unwrap();
+        for part in [
+            "1 protected path(s) not remembered (limit 1)",
+            "will not be noticed",
+            "`bulwark reset` clears the list",
+        ] {
+            assert!(notice.contains(part), "{notice}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: reset without a taint empties the list, and the next run starts it afresh.
+    #[test]
+    fn reset_empties_the_object_list() {
+        let (dir, path) = scratch_state("wo341f");
+        let x = ctx(1, vec![obj("/x", 1, 10)]);
+        let y = ctx(1, vec![obj("/y", 1, 20)]);
+        assert_eq!(cycle(&path, &x), Integrity::Clean);
+        assert_eq!(cycle(&path, &y), Integrity::Clean);
+        assert_eq!(reset(&path).unwrap(), None);
+        assert!(remembered(&path).is_empty());
+        let swapped = ctx(1, vec![obj("/x", 1, 77)]);
+        assert_eq!(cycle(&path, &swapped), Integrity::Clean);
+        assert_eq!(remembered(&path), vec![("/x".to_string(), 77)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-341@v1: neither finishing order of two overlapping runs may taint a later run.
+    #[test]
+    fn overlapping_runs_finishing_in_either_order_stay_clean() {
+        for (tag, older_finishes_first) in [("wo341g", true), ("wo341h", false)] {
+            let (dir, path) = scratch_state(tag);
+            let x = ctx(1, vec![obj("/x", 1, 10)]);
+            let y = ctx(1, vec![obj("/y", 1, 20)]);
+            let (a, first) = Run::start(&path, &x, |_| Ok(())).unwrap();
+            let (b, second) = Run::start(&path, &y, |_| Ok(())).unwrap();
+            assert_eq!((first, second), (Integrity::Clean, Integrity::Clean));
+            // WO-341@v1: swap the finishing order between the two passes.
+            let (one, two) = if older_finishes_first { (a, b) } else { (b, a) };
+            one.finish().unwrap();
+            two.finish().unwrap();
+            assert_eq!(cycle(&path, &x), Integrity::Clean);
+            assert_eq!(cycle(&path, &y), Integrity::Clean);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // WO-341@v1: a run without the deleted file is clean, and the file stays remembered.
+    #[test]
+    fn deleted_file_is_clean_while_absent_and_stays_remembered() {
+        let (dir, path) = scratch_state("wo341i");
+        let x = ctx(1, vec![obj("/x", 1, 10)]);
+        assert_eq!(cycle(&path, &x), Integrity::Clean);
+        // WO-341@v1: a path that cannot be stat'd contributes no object to its run.
+        assert_eq!(cycle(&path, &ctx(1, vec![])), Integrity::Clean);
+        assert_eq!(remembered(&path), vec![("/x".to_string(), 10)]);
+        // WO-341@v1: a different file created at that path later is a replacement.
+        let recreated = ctx(1, vec![obj("/x", 1, 77)]);
+        assert!(matches!(
+            cycle(&path, &recreated),
+            Integrity::Tainted(TaintReason::ObjectDrift { .. })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

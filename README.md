@@ -252,6 +252,16 @@ abandoned record after a SIGKILL, crash, OOM, or power loss taints the next run.
 Unverifiable run records also taint the state. If the records directory cannot
 be checked, the launch is refused. A protected path that changes inode identity
 or a policy file that changes for the same project can also trigger taint.
+<!-- WO-341@v1: say what the baseline keeps and what about a chosen state path is not checked. -->
+The identities are kept by path, so a run on other files does not drop them.
+<!-- WO-341@v1: name the limit, what happens at it, and what clears the list. -->
+Up to 65536 paths are remembered between runs. At the limit, remembered paths are
+still compared and renewed, but new ones are not remembered: each start says on
+stderr how many, and a swap of those files between runs is not noticed.
+`bulwark reset` clears the list; a reset while a run is live may leave that run's
+paths out of it.
+Bulwark does not check the folder of a `--state` path you choose yourself: keep it
+where other users cannot write.
 
 A tainted run denies protected reads by default and, in socket mode, bypasses the
 allow-session cache so every protected open is decided fresh — no pre-taint grant
@@ -259,8 +269,9 @@ survives (on macOS the verdicts are asked fresh at startup, and a session grant
 given then applies for that run). The taint is sticky and persists across restarts until an operator
 reviews the audit receipt (`source: "integrity"`) and acknowledges it:
 
+<!-- WO-341@v1: reset also forgets the remembered files. -->
 ```sh
-bulwark reset   # acknowledges taint and removes abandoned run records
+bulwark reset   # acknowledges taint, clears remembered files, removes abandoned run records
 ```
 
 This bounds the blast radius *after* an unclean recovery. It does not change the
