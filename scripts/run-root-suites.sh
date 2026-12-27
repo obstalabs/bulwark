@@ -30,7 +30,14 @@ HIVEBUS_SHA256_X86_64="b5c91b815959bbe15c67c7857d2da5f10665f3dd26cb1014b2413f361
 HIVEBUS_SHA256_ARM64="f47d4aed7f8a6c0bde77d55780926b7086e5109c18b6e4ea664187ecb27ae971"
 
 # WO-311: the login the localhost ssh suites use.
-TEST_USER="${BULWARK_TEST_USER:-nullbot}"
+# WO-339@v2: keep provisioning tied to the login hard-coded in the suites.
+readonly TEST_USER=nullbot
+
+# WO-339@v2: leave ample headroom above the roughly 251-second lane safety suite.
+readonly SUITE_TIME_LIMIT=900s
+
+# WO-339@v2: protect the engine path shared by all of the remote suites.
+readonly ENGINE_PATH=/usr/local/bin/bulwark
 
 # The caller's PATH (`sudo env PATH=...`, a stripped login) often lacks the system
 # admin directories that hold useradd, visudo and sshd; the runner must not depend on it.
@@ -42,20 +49,43 @@ log() { printf '[run-root-suites] %s\n' "$*"; }
 # WO-311: a setup failure stops the run with a message.
 die() { printf '[run-root-suites] FATAL: %s\n' "$*" >&2; exit 1; }
 
+# WO-339@v2: reject an incompatible login before touching the VM or running tests.
+[[ "${BULWARK_TEST_USER-$TEST_USER}" == "$TEST_USER" ]] \
+    || die "BULWARK_TEST_USER must be $TEST_USER (the localhost suites use $TEST_USER)"
+
 # One temp root for everything this run stages, removed on every exit path (die included).
 # WO-311: one staging root, removed on every exit path.
 WORK_TMP=""
+# WO-339@v2: register the original linger state before attempting to change it.
+LINGER_RESTORE=""
 # WO-311: remove the staging root if it was made.
-cleanup() { [ -z "$WORK_TMP" ] || rm -rf "$WORK_TMP"; }
+# WO-339@v2: restore linger and discard private engine installs on exit.
+cleanup() {
+    # WO-339@v2: let restoration finish if shutdown signals reach the whole process group.
+    trap '' HUP INT TERM
+    if [ -n "$LINGER_RESTORE" ] && ! loginctl "$LINGER_RESTORE" "$TEST_USER"; then
+        [ -z "$WORK_TMP" ] || rm -rf "$WORK_TMP"
+        die "could not restore linger for $TEST_USER ($LINGER_RESTORE)"
+    fi
+    [ -z "$WORK_TMP" ] || rm -rf "$WORK_TMP"
+}
 trap cleanup EXIT
+# WO-339@v2: route termination signals through cleanup as well.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cd "$(dirname "$0")/.."
 
 [ "$(id -u)" -eq 0 ] || die "must run as root (sudo scripts/run-root-suites.sh)"
 [ "$(uname -s)" = "Linux" ] || die "the root suites need a Linux VM"
+# WO-339@v2: refuse any existing engine, including a dangling symlink, before provisioning.
+[[ ! -e "$ENGINE_PATH" && ! -L "$ENGINE_PATH" ]] || die "engine already installed at $ENGINE_PATH"
 command -v cargo >/dev/null 2>&1 || die "cargo not on root's PATH; install the Rust toolchain for root"
 # Every non-coreutils tool the runner calls, checked up front so a missing one fails at the start by name.
-for tool in ssh ssh-keygen sshd sudo visudo getent curl sha256sum tar; do
+# WO-339@v2: require the deadline and namespace tools before provisioning the VM.
+# WO-339@v2: require mount for the suite-private engine directory.
+for tool in ssh ssh-keygen sshd sudo visudo getent curl sha256sum tar timeout unshare ip mount; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH ($PATH)"
 done
 # useradd is only needed when the test user does not exist yet.
@@ -260,6 +290,50 @@ fill HIVEBUS_SHA256_* in this script"
     log "hivebus $HIVEBUS_VERSION installed (checksum verified) at $HIVEBUS_BIN; the proof uses it"
 }
 
+# WO-339@v2: keep the test user's shared memory alive across namespaced SSH sessions.
+setup_linger() {
+    if ! command -v loginctl >/dev/null 2>&1 || ! loginctl list-users >/dev/null 2>&1; then
+        log "loginctl or logind unavailable; continuing without enabling linger"
+        return
+    fi
+
+    # WO-339@v2: logind's persistent marker also works for a user without an active session.
+    LINGER_RESTORE=disable-linger
+    if [ -e "/var/lib/systemd/linger/$TEST_USER" ]; then
+        LINGER_RESTORE=enable-linger
+    fi
+    loginctl enable-linger "$TEST_USER" || die "could not enable linger for $TEST_USER"
+}
+
+# WO-339@v2: kill the process group at the deadline and contain detached SSH jobs
+# and watchers in a PID namespace. Private mounts vanish when its processes die.
+run_suite() {
+    # WO-339@v2: put installs in a fresh runner-owned directory for each suite.
+    local engine_stage
+    engine_stage="$(mktemp -d "$WORK_TMP/engine.XXXXXX")" || return
+    mkdir -m 755 "$engine_stage/upper" "$engine_stage/work" || return
+
+    # WO-339@v2: expand the suite command only inside the namespace.
+    # shellcheck disable=SC2016
+    timeout --signal=KILL "$SUITE_TIME_LIMIT" \
+        unshare --fork --kill-child --mount-proc --net --pid bash -euc '
+            # WO-339@v2: direct writes to the engine path into the suite overlay.
+            mount -t overlay overlay -o "lowerdir=/usr/local/bin,upperdir=$2/upper,workdir=$2/work" /usr/local/bin
+            # WO-339@v2: keep the localhost SSH server inside the suite namespace.
+            ip link set lo up
+            "$(command -v sshd)" -D -o ListenAddress=127.0.0.1 -o PidFile=none &
+            until ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+                "$1@localhost" true >/dev/null 2>&1; do
+                kill -0 "$!"
+                sleep 1
+            done
+            # WO-339@v2: pass only test arguments on to cargo.
+            shift 2
+            # WO-339@v2: keep the shell as PID 1 until the suite exits.
+            cargo test "$@"
+        ' bash "$TEST_USER" "$engine_stage" "$@"
+}
+
 # --- build + run the remote suites (WO-311 criterion 5) --------------------
 # WO-311: build, then run each remote suite in turn.
 run_suites() {
@@ -278,13 +352,23 @@ run_suites() {
         if [ "$suite" = remote_receipts ]; then
             test_args+=(--show-output)
         fi
-        cargo test --features fault-injection --test "$suite" -- "${test_args[@]}" 2>&1 \
-            | tee "$logdir/$suite.log"
+        # WO-339@v2: preserve the pipeline failure and identify a timed-out suite.
+        run_suite --features fault-injection --test "$suite" -- "${test_args[@]}" 2>&1 \
+            | tee "$logdir/$suite.log" || {
+                # WO-339@v2: distinguish the deadline's SIGKILL from test failures.
+                local status=$?
+                if [ "$status" -eq 137 ]; then
+                    die "$suite exceeded its time limit ($SUITE_TIME_LIMIT); log: $logdir/$suite.log"
+                fi
+                return "$status"
+            }
     done
     log "all remote suites passed; logs: $logdir"
 }
 
 setup_ssh_shim
 setup_ssh
+# WO-339@v2: enable linger after the account exists and before it runs suites.
+setup_linger
 setup_hivebus
 run_suites
