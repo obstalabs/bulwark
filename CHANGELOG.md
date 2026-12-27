@@ -6,12 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-27
+
 ### Fixed
 
-- <!-- WO-222@v2: reserve private remote staging directories. --> `bulwark ssh` refuses pre-existing deploy and hardened run paths and writable staging parents without the sticky bit.
-- <!-- WO-210@v2: surface worker options that hardened SSH cannot honor. --> `bulwark ssh --hardened` now rejects `--worker-uid` and `--auto-worker-uid` before connecting.
-- <!-- WO-332@v1: secure the local streamed-gate download. --> `bulwark ssh` announces local gate downloads and verifies them in a fresh private directory without reusing a temporary cache.
-- <!-- WO-333@v1: wait for the main SSH result after clean prompt EOF. --> `bulwark ssh` now preserves the agent's exit status when remote cleanup delays the main SSH session after the prompt lane closes cleanly.
+- <!-- WO-222@v2: reserve private remote staging directories. --> `bulwark ssh` now creates its directories on the remote host exclusively and refuses to run if one already exists. Before, another user on that host who created the directory first could have it used for the run. It also refuses when the parent directory is writable by others without the sticky bit.
+- <!-- WO-210@v2: surface worker options that hardened SSH cannot honor. --> `bulwark ssh --hardened` now refuses `--worker-uid` and `--auto-worker-uid` before connecting. Before, it ignored them without a message.
+- <!-- WO-332@v1: secure the local streamed-gate download. --> `bulwark ssh` no longer runs a gate left in a shared temporary directory. It downloads the gate for each run that needs one, checks it in a fresh private directory, and says so before it contacts the release host.
+- <!-- WO-333@v1: wait for the main SSH result after clean prompt EOF. --> `bulwark ssh` no longer reports a successful run as failed when the clean-up on the remote host takes longer than 2 seconds.
 
 <!-- WO-291@v4: the read-floor compiler's comments name its current revision; no change for users. -->
 
