@@ -12,6 +12,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-334@v1: catch two more default enforcement startup failures. --> On Linux, `bulwark doctor` now checks for readable `cgroup.procs` and `cgroup.events` and verifies the gate's OOM protection, which can require `CAP_SYS_RESOURCE`.
 
 - <!-- WO-339@v2: refuse an incompatible test login and bound each root suite. --> The root test runner (`scripts/run-root-suites.sh`) now refuses a `BULWARK_TEST_USER` other than the login the suites use, and ends any suite that runs past its time limit, killing everything that suite started. Before, another login passed the runner's own check and the suites then waited forever at a sudo password prompt. <!-- WO-339@v2: keep suite shared memory alive and contain engine installs. --> The runner temporarily enables linger when logind is available, refuses a preinstalled engine, and discards each suite's private engine install on exit.
+- <!-- WO-334@v1: report whether the Linux gate can start. --> On Linux, `bulwark doctor` now tests fanotify permissions and cgroup v2 support, so root in a restricted container no longer gets a false pass.
+- <!-- WO-328@v2: anyone who can read these files can lock them. --> An integrity lock file that group or others can access stops the launch, and a run record they can access taints it; remove the file or set mode 0600.
+- <!-- WO-328@v2: track each live run separately. --> Healthy runs sharing an integrity state file no longer trigger false taint warnings.
+- <!-- WO-328@v2: reload shared state at shutdown. --> A run finishing no longer erases a taint recorded by another run.
 
 ## [0.13.1] - 2026-12-27
 

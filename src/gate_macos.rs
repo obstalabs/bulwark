@@ -10,6 +10,8 @@
 
 use std::ffi::CString;
 use std::fs;
+// WO-328@v2: give the stopped child the run lock descriptor to close.
+use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -172,6 +174,8 @@ unsafe fn drop_to(creds: WorkerCreds) -> std::result::Result<(), i32> {
 // WO-224@v1: provide the stopped child with its prepared worker environment.
 // WO-224: keep the Endpoint Security edge's own environment separate from the worker's.
 // WO-292@v1: the CLI has no floor yet (WO-293); this surface stays the Linux gate's.
+// WO-328@v2: pass the run descriptor through to stopped-child setup.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     mode: GateMode,
     consent: Option<Box<dyn ConsentDecider + Send>>,
@@ -182,6 +186,8 @@ pub fn run(
     // WO-224@v1: carry the environment with the credentials through stopped spawn.
     // WO-224: keep the child's exec storage owned for the duration of the launch.
     worker: Option<crate::Worker>,
+    // WO-328@v2: close this inherited lock before the worker stops.
+    run_record: Option<RawFd>,
 ) -> Result<RunOutcome> {
     run_with_floor(
         mode,
@@ -192,6 +198,8 @@ pub fn run(
         command,
         worker,
         None,
+        // WO-328@v2: forward the descriptor for immediate post-fork close.
+        run_record,
     )
 }
 
@@ -200,6 +208,7 @@ pub fn run(
 // supervises the trampoline from its first instruction, and any install failure ends
 // the run before the agent executes anything.
 #[allow(clippy::too_many_arguments)]
+// WO-328@v2: carry the record lock through to the pre-stop close.
 pub(crate) fn run_with_floor(
     mode: GateMode,
     mut consent: Option<Box<dyn ConsentDecider + Send>>,
@@ -209,6 +218,8 @@ pub(crate) fn run_with_floor(
     command: &[String],
     worker: Option<crate::Worker>,
     floor: Option<String>,
+    // WO-328@v2: prevent an orphaned stopped worker from holding the supervisor's lock.
+    run_record: Option<RawFd>,
 ) -> Result<RunOutcome> {
     if command.is_empty() {
         bail!("no command given");
@@ -277,7 +288,8 @@ pub(crate) fn run_with_floor(
         .transpose()?;
     // WO-224@v1: hand the prebuilt environment to the child before it stops.
     // WO-224: keep environment lookups and allocation in the parent.
-    let child = spawn_stopped(command, worker.as_ref(), floor.as_ref())?;
+    // WO-328@v2: give the child the lock number before it enters the stopped launch state.
+    let child = spawn_stopped(command, worker.as_ref(), floor.as_ref(), run_record)?;
     // WO-292@v1: drop the launcher's copies of the child ends, or EOF never arrives.
     if let Some(floor) = floor.as_mut() {
         floor.close_child_ends();
@@ -641,10 +653,13 @@ fn last_fd_to_close(soft_limit: libc::rlim_t) -> libc::c_int {
 // WO-273@v1: close inherited descriptors when the resumed child is ready to exec.
 // WO-273: keep the descriptor cleanup confined to the agent child.
 // WO-292@v1: with a floor, the resumed child execs the trampoline instead of the agent.
+// WO-328@v2: release the inherited record before stopping for the ES edge.
 fn spawn_stopped(
     command: &[String],
     worker: Option<&crate::Worker>,
     floor: Option<&FloorLaunch>,
+    // WO-328@v2: carry the descriptor across fork without touching the parent's lock.
+    run_record: Option<RawFd>,
 ) -> Result<StoppedChild> {
     let prog = CString::new(command[0].as_bytes())?;
     let argv: Vec<CString> = command
@@ -683,6 +698,10 @@ fn spawn_stopped(
     }
     if pid == 0 {
         unsafe {
+            // WO-328@v2: a supervisor killed during edge setup must leave an unlocked record.
+            if let Some(fd) = run_record {
+                libc::close(fd);
+            }
             // Stop so the edge can subscribe by this PID before the command runs.
             libc::raise(libc::SIGSTOP);
             // Resumed (SIGCONT) only once the edge is live. Drop privileges now —
@@ -725,7 +744,8 @@ fn spawn_stopped(
 pub(crate) fn run_floor_ungated(profile: String, command: &[String]) -> Result<i32> {
     // WO-302@v1: no uid drop here, so the trampoline inherits this process's environment.
     let mut floor = FloorLaunch::prepare(profile, command, None)?;
-    let child = spawn_stopped(command, None, Some(&floor))?;
+    // WO-328@v2: the standalone floor path has no integrity record.
+    let child = spawn_stopped(command, None, Some(&floor), None)?;
     floor.close_child_ends();
     let pid = child.pid;
     wait_until_stopped(pid).with_context(|| {
@@ -1126,7 +1146,8 @@ mod supervise_tests {
             format!("echo ran > '{}'", ran.display()),
         ];
         // WO-292@v1: no read floor in this edge-readiness check.
-        let child = spawn_stopped(&command, None, None).expect("spawn stopped child");
+        // WO-328@v2: this isolated spawn test does not own an integrity record.
+        let child = spawn_stopped(&command, None, None, None).expect("spawn stopped child");
         wait_until_stopped(child.pid).expect("child stopped");
         let ready = dir.join("ready");
         let mut edge = Command::new("/bin/sh")

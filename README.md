@@ -244,14 +244,14 @@ a lever an agent may pull must be a ratchet.
 
 ## Integrity circuit-breaker
 
-Each run records its integrity context — a generation counter, a clean-shutdown
-marker, a digest of the policy file it loaded, and the inode identity of every
-protected object — to a state file. The next run enters **tainted mode** when the
-prior run ended uncleanly (no clean-shutdown marker: a `SIGKILL`, crash, OOM, or
-power loss), when a protected path now resolves to a different inode
-(object-identity drift), or when the `Bulwark.toml` for the same project has
-different contents than last time (policy tamper: bulwark gates reads, not
-writes, so an agent rewriting its own policy is caught on the next launch).
+<!-- WO-328@v2: explain how concurrent supervisors and abandoned records affect taint. -->
+Each supervised run records its generation, policy digest, and protected object
+identities in the integrity state file. It holds a lock on its own record beside
+that file while it runs, so healthy concurrent runs can share the state. An
+abandoned record after a SIGKILL, crash, OOM, or power loss taints the next run.
+Unverifiable run records also taint the state. If the records directory cannot
+be checked, the launch is refused. A protected path that changes inode identity
+or a policy file that changes for the same project can also trigger taint.
 
 A tainted run denies protected reads by default and, in socket mode, bypasses the
 allow-session cache so every protected open is decided fresh — no pre-taint grant
@@ -260,7 +260,7 @@ given then applies for that run). The taint is sticky and persists across restar
 reviews the audit receipt (`source: "integrity"`) and acknowledges it:
 
 ```sh
-bulwark reset   # clears the taint marker after review
+bulwark reset   # acknowledges taint and removes abandoned run records
 ```
 
 This bounds the blast radius *after* an unclean recovery. It does not change the
