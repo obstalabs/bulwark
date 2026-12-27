@@ -553,9 +553,10 @@ fn remote_teardown_preserves_agent_status_and_evidence() {
             ));
             continue;
         }
+        // WO-348@v1: the second cleanup pass finds the directory gone and has nothing to remove.
         assert_eq!(
             fs::read_to_string(run.root.join("cleanup")).unwrap(),
-            "done\ndone\n"
+            "done\n"
         );
         assert!(!fs::read_dir(&run.root).unwrap().any(|entry| {
             entry

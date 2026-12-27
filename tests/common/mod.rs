@@ -445,6 +445,7 @@ fn remote_directory_canary(parent: &Path) -> String {
 
 // WO-222@v2: exercise existing-path refusals with inert entries and record every reservation.
 // WO-340@v2: superseded: directory and link collisions now hold executable canaries that record any launch.
+// WO-348@v1: also replace a staged gate between two connections, and launch one without sudo.
 #[allow(dead_code)] // Only the remote deploy and hardened suites need transport fixtures.
 pub fn remote_directory_fixture(root: &Path, real_ssh: bool) -> Command {
     use std::os::unix::fs::PermissionsExt;
@@ -479,12 +480,16 @@ pub fn remote_directory_fixture(root: &Path, real_ssh: bool) -> Command {
 
     // WO-222@v2: supply the same transport interception to VM and unprivileged tests.
     let ssh = root.join("ssh");
+    // WO-348@v1: hold every remote command in a file of its own.
+    fs::create_dir(root.join("sent")).unwrap();
     fs::write(
         &ssh,
         r#"#!/bin/sh
 set -eu
 for command do :; done
 printf '\n--ssh-command--\n%s\n' "$command" >> "$DIR_FIXTURE/commands"
+# WO-348@v1: a gate and its lanes connect at the same time, and here their commands cannot mix.
+printf '%s\n' "$command" > "$(mktemp "$DIR_FIXTURE/sent/XXXXXX")"
 case "$command" in
     *__memfd-probe*|*'sudo -n "$d/probe"'*)
         printf '%s\n' "$command" >> "$DIR_FIXTURE/probes"
@@ -496,16 +501,52 @@ if [ "$REAL_SSH" = no ]; then
         'uname -s -m') printf 'Linux %s\n' "$(uname -m)"; exit 0;;
         'command -v bulwark') echo bulwark; exit 0;;
         # WO-222@v2: resolve consent identities and close auxiliary lanes without a gate.
-        'id -u') echo 1000; exit 0;;
+        # WO-348@v1: a test without root has to be the worker itself, so it names the login uid.
+        'id -u') echo "$LOGIN_UID"; exit 0;;
         *'getent passwd'*) echo 60000; exit 0;;
         *'stream only the verified existing prompt FIFO'*|*'conv=nocreat'*) exit 0;;
         *landlock-check*) case "$command" in *bulwark-deploy-*) ;; *) exit 0;; esac;;
     esac
-    command=$(printf '%s\n' "$command" | sed -E "s@/dev/shm|/tmp@$DIR_FIXTURE/parent@g")
+    # WO-348@v1: dist reports a path that is mapped already, so never map the scratch root itself.
+    command=$(printf '%s\n' "$command" | sed -E -e "s@$DIR_FIXTURE@%FIXTURE%@g" \
+        -e "s@/dev/shm|/tmp@%FIXTURE%/parent@g" -e "s@%FIXTURE%@$DIR_FIXTURE@g")
+    create_entry() { "$@"; }
+    # WO-348@v1: without a second user, only its mode tells a replacement from the staged directory.
+    foreign_mode=755
+else
+    create_entry() { runuser -u nobody -- "$@"; }
+    # WO-348@v1: with a second user, only its owner does.
+    foreign_mode=700
+fi
+# WO-348@v1: before the chosen command, another program takes the place of each staged gate.
+if [ -n "$REPLACE_BEFORE" ] && [ -f "$DIR_FIXTURE/paths" ]; then
+    case "$command" in *"$REPLACE_BEFORE"*)
+        for staged in $(grep /bulwark-deploy- "$DIR_FIXTURE/paths"); do
+            rm -rf "$staged"
+            create_entry cp -Rp "$DIR_FIXTURE/parent/foreign" "$staged"
+            # WO-348@v1: dist starts its program from a directory below the staged one.
+            nested=$(printf '%s\n' "$command" | grep -oE "$staged/[^/ ]+/bulwark" | head -n 1)
+            [ -z "$nested" ] || create_entry cp -Rp "$DIR_FIXTURE/parent/foreign" "${nested%/bulwark}"
+            create_entry chmod "$foreign_mode" "$staged"
+            printf '%s\n' "$staged" >> "$DIR_FIXTURE/replaced"
+        done;;
+    esac
+fi
+# WO-348@v1: let the chosen command find a run directory of another owner, with links for key files.
+if [ -n "$REPLACE_RUN_BEFORE" ] && [ ! -f "$DIR_FIXTURE/replaced-run" ]; then
+    case "$command" in *"$REPLACE_RUN_BEFORE"*)
+        run=$(grep /bulwark-remote- "$DIR_FIXTURE/paths")
+        rm -rf "$run"
+        create_entry mkdir -m 700 "$run" "$run/hivebus"
+        for name in architect.pub worker.seed; do
+            create_entry ln -s "$DIR_FIXTURE/marker-$name" "$run/hivebus/$name"
+        done
+        printf '%s\n' "$run" > "$DIR_FIXTURE/replaced-run";;
+    esac
 fi
 # WO-222@v2: capture consent's standalone run reservation as well as scripted mkdir.
-dir=$(printf '%s\n' "$command" | awk '/^if ! mkdir -m 700 / {sub(/;$/, "", $6); print $6; exit} /^mkdir -m 700 / {print $4; exit} /^mkdir -p / {print $3; exit}')
-if [ -n "$dir" ]; then
+# WO-348@v1: a launch that stages its own gate reserves two directories, so take all of them.
+for dir in $(printf '%s\n' "$command" | awk '/^if ! mkdir -m 700 / {sub(/;$/, "", $6); print $6} /^mkdir -m 700 / {print $4} /^mkdir -p / {print $3}'); do
     printf '%s\n' "$dir" >> "$DIR_FIXTURE/paths"
     case "$dir" in
         */bulwark-deploy-*) kind=deploy;;
@@ -520,11 +561,6 @@ if [ -n "$dir" ]; then
         exit 0
     fi
     if [ "$kind" = "$COLLISION_PATH" ]; then
-        if [ "$REAL_SSH" = yes ]; then
-            create_entry() { runuser -u nobody -- "$@"; }
-        else
-            create_entry() { "$@"; }
-        fi
         case "$COLLISION" in
             dir)
                 # WO-222@v2: reproduce a writable directory planted by a foreign UID on the VM.
@@ -543,7 +579,7 @@ if [ -n "$dir" ]; then
                 create_entry ln -s "$DIR_FIXTURE/parent/foreign" "$dir";;
         esac
     fi
-fi
+done
 if [ "$REAL_SSH" = yes ]; then
     PATH=$REAL_PATH exec ssh "$@"
 fi
@@ -569,6 +605,28 @@ if [ "${0##*/}" = sudo ] && [ "$#" -eq 4 ] &&
     [ "$4" = "$(cat "$DIR_FIXTURE/owned-run")" ]; then
     exec rm -rf -- "$4"
 fi
+# WO-348@v1: a test that launches a staged gate needs every rung to deliver and start one.
+if [ "$RUN_STAGED" = yes ]; then
+    case "${0##*/}" in
+        sudo)
+            [ "$1" != -n ] || shift
+            exec "$@";;
+        scp)
+            for to do :; done
+            exec cp "$DIR_FIXTURE/gate" "$DIR_FIXTURE/parent${to#*:/tmp}";;
+        curl)
+            # WO-348@v1: $2 is the release URL and $4 the file name, the checksum comes second.
+            name=${2##*/}
+            name=${name%.tar.gz}
+            case "$2" in
+                *.sha256) exec sha256sum bulwark.tar.gz > "$4";;
+            esac
+            mkdir -p "$DIR_FIXTURE/release/$name"
+            cp "$DIR_FIXTURE/gate" "$DIR_FIXTURE/release/$name/bulwark"
+            chmod 755 "$DIR_FIXTURE/release/$name/bulwark"
+            exec tar czf "$4" -C "$DIR_FIXTURE/release" "$name";;
+    esac
+fi
 printf '%s\n' "$0 $*" >> "$DIR_FIXTURE/attempts"
 exit 99
 "#,
@@ -578,7 +636,12 @@ exit 99
     }
     // WO-222@v2: a harmless payload suffices when the probe and execution are simulated.
     let gate = root.join("gate");
-    fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+    // WO-348@v1: record each start, so a test can tell this gate from a program put in its place.
+    fs::write(
+        &gate,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DIR_FIXTURE/gate-runs\"\n",
+    )
+    .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bulwark"));
     // WO-222@v2: retain the VM harness's SSH and SCP configuration behind the fixture.
     let real_path = std::env::var("PATH").unwrap();
@@ -589,6 +652,12 @@ exit 99
         .env("DIR_FIXTURE", root)
         .env("COLLISION", "none")
         .env("COLLISION_PATH", "deploy")
+        // WO-348@v1: replace and launch nothing unless a test asks for it.
+        .env("REPLACE_BEFORE", "")
+        .env("REPLACE_RUN_BEFORE", "")
+        .env("RUN_STAGED", "no")
+        // WO-348@v1: a login uid that no worker of these launches has.
+        .env("LOGIN_UID", "1000")
         .env(
             "BULWARK_GATE_BINARY",
             if real_ssh {

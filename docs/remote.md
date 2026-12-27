@@ -239,6 +239,22 @@ same floor as local `bulwark run --hardened`, applied by the remote kernel.
 These are two separate answers, not a combination: `--worker-uid` (gate mode) stops
 the agent from killing the gate, and `--hardened` runs no gate that could die.
 
+<!-- WO-348@v1: say on which connection each rung stages, checks and starts the gate. -->
+A hardened launch opens one SSH connection for the preflight and another for the
+agent. What each of them does with the gate depends on the `--deploy` rung:
+
+- **`memfd`, `shm`:** each connection receives the gate on standard input, places
+  it in a new private directory of its own and removes that directory when it
+  ends. The launch starts only the gate that it has just received. Because
+  standard input carries the gate, the agent has no terminal on these rungs and
+  reads end-of-file from standard input.
+- **`scp`, `dist`:** an earlier connection places the gate once. The preflight and
+  the launch each [check it](#gate-delivery-vs-agent-delivery): its directory before
+  they do anything else, the program directly before they start it. The launch
+  removes it at the end, and so does a preflight that fails.
+  <!-- WO-348@v1: one check of the directory is the first act of each connection. -->
+- **`never`:** both connections use the installed `bulwark`, and nothing is staged.
+
 ## Gate delivery vs agent delivery
 
 These are two different things, and Bulwark OSS handles only the first.
@@ -269,6 +285,28 @@ mode `0700`. A directory, file or symbolic link already at the requested path
 causes the launch to fail and is left in place. A group- or world-writable
 staging parent must have its sticky bit set. Capability probes use their own
 random directories, separate from the deployment used to launch the agent.
+
+<!-- WO-348@v1: the check covers both modes, and a refusal tells the user what was found. -->
+`scp` and `dist` place the gate in one connection and start it in a later one, so
+with and without `--hardened` the later one checks it first. The gate starts only
+if its directory is still a real directory (not a link) of the login user with
+mode `0700`, and the program in it is a regular file of the login user. Otherwise
+the launch prints `[bulwark] staged gate refused:` with the path and what is wrong
+with it, starts nothing and fails. A directory that is not its own stays in place.
+
+<!-- WO-348@v1: the run directory passes the same check, and cleanup asks it once more. -->
+Without `--hardened`, the run directory is made in one connection and used in later
+ones. Each of those, the two that open the lanes included, first checks that this is
+still a real directory (not a link) of the login user with mode `0700`. Otherwise it
+names the path in a line such as `[bulwark] run directory refused:`, opens, writes
+and removes nothing in it, and the launch fails.
+
+<!-- WO-348@v1: say what goes with a refused launch and what cleanup leaves in place. -->
+The launch also fails if something already exists at the path of a lane or a hivebus
+key. When that is a lane, or when the staged program is refused, the run directory and
+the staged gate's directory are removed at once. After a run, in both modes, cleanup
+checks each directory again before it opens or removes anything in it. One that does
+not pass stays as it is, and a line `[bulwark] cleanup skipped:` names it.
 
 <!-- WO-272@v1: SSH originally omitted `--receipts`. WO-317 adds persistent remote decision receipts. -->
 When running with consent, `bulwark ssh` writes file decisions to a root-owned

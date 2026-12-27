@@ -329,14 +329,359 @@ fn hardened_run_collision_removes_only_the_staged_deploy() {
         String::from_utf8_lossy(&out.stderr).contains("could not exclusively create remote dir")
     );
     // WO-222@v2: the collision happens in the second SSH after the deploy directory was staged.
+    // WO-348@v1: superseded: the preflight's directory is gone by then, the launch has none yet.
     let log = fs::read_to_string(root.join("paths")).unwrap();
     // WO-222@v2: confirm preflight staging was reaped while the run directory survived.
     let paths: Vec<_> = log.lines().map(std::path::Path::new).collect();
-    assert_eq!(paths.len(), 2, "{log}");
-    assert!(!paths[0].exists(), "{log}");
+    // WO-348@v1: the third path is the directory that this launch would have staged in.
+    assert_eq!(paths.len(), 3, "{log}");
+    assert!(!paths[0].exists() && !paths[2].exists(), "{log}");
     common::assert_remote_directory_preserved(paths[1], &root.join("parent"), "dir", false);
     assert!(!root.join("attempts").exists(), "{out:?}");
     fs::remove_dir_all(root).unwrap();
+}
+
+// WO-348@v1: name each mode by the text of its launch command, the doubles look for the same text.
+const HARDENED: &str = "run --hardened";
+// WO-348@v1: the consent launch takes its staged gate from the same delivery code.
+const CONSENT: &str = "run --consent";
+// WO-348@v1: these rungs stream the gate into the connection that starts it.
+const STREAMED_RUNGS: &[&str] = &["memfd", "shm"];
+// WO-348@v1: these rungs stage it in an earlier connection, which the doubles can do on Linux.
+const EARLIER_RUNGS: &[&str] = if cfg!(target_os = "linux") {
+    &["scp", "dist"]
+} else {
+    &[]
+};
+
+// WO-348@v1: compare all that one launch has started and left behind in a single step.
+#[derive(Debug, Default, PartialEq)]
+struct StagedLaunch {
+    // WO-348@v1: a refusal on the login host has an exit code of its own.
+    code: Option<i32>,
+    // WO-348@v1: a program that took the place of a staged gate must never start.
+    replacement_ran: bool,
+    // WO-348@v1: the gate that this launch delivered has started the agent command.
+    gate_ran: bool,
+    // WO-348@v1: a refusal has to say so where the user sees it.
+    refused: bool,
+    // WO-348@v1: count the replacements that are still there, they belong to someone else.
+    replacements: usize,
+    // WO-348@v1: list everything else that is still there.
+    left: Vec<PathBuf>,
+}
+
+// WO-348@v1: launch through the command doubles, with staged gates replaced before one command.
+fn staged_launch(mode: &str, rung: &str, replace_before: &str) -> (StagedLaunch, String) {
+    let root = scratch("staged-launch");
+    let mut cli = common::remote_directory_fixture(&root, false);
+    cli.args(["ssh", "fixture", "--deploy", rung]);
+    if mode == HARDENED {
+        cli.args(["--hardened", "--allow", "/fixture/**"]);
+    } else {
+        cli.args(["--auto-worker-uid", "--auto", "deny"]);
+        cli.args(["--protect", "/fixture-secret"]);
+    }
+    let out = cli
+        .args(["--", "true"])
+        .env("RUN_STAGED", "yes")
+        .env("REPLACE_BEFORE", replace_before)
+        .output()
+        .unwrap();
+    let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+    output.push_str(&String::from_utf8_lossy(&out.stderr));
+
+    // WO-348@v1: the doubles log each replacement, and the gate logs each of its starts.
+    let log = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let replaced: Vec<_> = log("replaced").lines().map(PathBuf::from).collect();
+    let parent = root.join("parent");
+    // WO-348@v1: the fixture itself owns these two entries.
+    let fixture = [parent.join("foreign"), parent.join("canary-ran")];
+    let launch = StagedLaunch {
+        code: out.status.code(),
+        replacement_ran: fixture[1].exists(),
+        gate_ran: log("gate-runs").lines().any(|run| run.contains(mode)),
+        refused: output.contains("[bulwark] staged gate refused: "),
+        replacements: replaced
+            .iter()
+            .filter(|dir| dir.join("sentinel").exists())
+            .count(),
+        left: fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !fixture.contains(path) && !replaced.contains(path))
+            .collect(),
+    };
+    fs::remove_dir_all(root).unwrap();
+    (launch, output)
+}
+
+// WO-348@v1: an ordinary launch works in both modes on every rung and leaves nothing behind.
+#[test]
+fn staged_gate_runs_and_leaves_nothing() {
+    for mode in [HARDENED, CONSENT] {
+        for rung in STREAMED_RUNGS.iter().chain(EARLIER_RUNGS) {
+            let (launch, output) = staged_launch(mode, rung, "");
+            let expected = StagedLaunch {
+                code: Some(0),
+                gate_ran: true,
+                ..StagedLaunch::default()
+            };
+            assert_eq!(launch, expected, "{mode} {rung}: {output}");
+        }
+    }
+}
+
+// WO-348@v1: what replaces a staged gate between two connections is neither started nor removed.
+#[test]
+fn launch_never_starts_a_replaced_gate() {
+    // WO-348@v1: report every rung and mode that is wrong instead of only the first one.
+    let mut wrong = Vec::new();
+    for mode in [HARDENED, CONSENT] {
+        for rung in STREAMED_RUNGS.iter().chain(EARLIER_RUNGS) {
+            let (launch, output) = staged_launch(mode, rung, mode);
+            // WO-348@v1: only a hardened streamed launch had an earlier directory, its preflight's.
+            let expected = if STREAMED_RUNGS.contains(rung) {
+                StagedLaunch {
+                    code: Some(0),
+                    gate_ran: true,
+                    replacements: usize::from(mode == HARDENED),
+                    ..StagedLaunch::default()
+                }
+            } else {
+                StagedLaunch {
+                    code: Some(73),
+                    refused: true,
+                    replacements: 1,
+                    ..StagedLaunch::default()
+                }
+            };
+            if launch != expected {
+                wrong.push(format!(
+                    "{mode} {rung}: {launch:?}, expected {expected:?}\n{output}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// WO-348@v1: the preflight starts an earlier gate as the login user, so it checks that gate too.
+#[test]
+fn preflight_never_starts_a_replaced_gate() {
+    for rung in EARLIER_RUNGS {
+        let (launch, output) = staged_launch(HARDENED, rung, "landlock-check");
+        // WO-348@v1: the client reports a refused preflight as its own failure.
+        let expected = StagedLaunch {
+            code: Some(1),
+            refused: true,
+            replacements: 1,
+            ..StagedLaunch::default()
+        };
+        assert_eq!(launch, expected, "{rung}: {output}");
+    }
+}
+
+// WO-348@v1: this rung starts the gate that is installed on the login host.
+const INSTALLED_RUNG: &[&str] = &["never"];
+// WO-348@v1: a consent dispatch with key files sends three commands more than one without.
+const WITH_KEYS: &str = "with hivebus keys";
+// WO-348@v1: hardened mode accepts no key files, so this is its only form.
+const WITHOUT_KEYS: &str = "without hivebus keys";
+// WO-348@v1: which dispatches send a command, its name in a report, and text that only it contains.
+const SENT_COMMANDS: &[(&str, &str, &str)] = &[
+    ("memfd", "memfd probe", "__memfd-probe"),
+    ("shm", "shm probe", "\"$d/probe\""),
+    ("scp", "chmod of the copied gate", "chmod +x "),
+    ("dist", "dist fetch", "sha256sum -c "),
+    (
+        "never",
+        "lookup of the installed gate",
+        "command -v bulwark",
+    ),
+    (WITH_KEYS, "hivebus directory", "sudo mkdir "),
+    (WITH_KEYS, "architect key file", "/architect.pub"),
+    (WITH_KEYS, "worker key file", "/worker.seed"),
+    (CONSENT, "consent gate", CONSENT),
+    (CONSENT, "prompt lane", "existing prompt FIFO"),
+    (CONSENT, "verdict lane", "conv=nocreat"),
+    (HARDENED, "hardened preflight", "landlock-check"),
+    (HARDENED, "hardened launch", HARDENED),
+];
+// WO-348@v1: the launcher stops both lanes once the gate has ended, so this gate lets them connect.
+const PATIENT_GATE: &str = r#"#!/bin/sh
+case "$*" in *'run --consent'*)
+    i=0
+    until grep -q 'existing prompt FIFO' "$DIR_FIXTURE"/sent/* &&
+        grep -q 'conv=nocreat' "$DIR_FIXTURE"/sent/*; do
+        i=$((i + 1))
+        [ "$i" -lt 100 ] || exit 1
+        sleep 0.1
+    done;;
+esac
+"#;
+
+// WO-348@v1: send one whole dispatch through the command doubles and return every remote command.
+fn sent_commands(mode: &str, rung: &str, keys: &str) -> Vec<String> {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("sent-commands");
+    let mut cli = common::remote_directory_fixture(&root, false);
+    // WO-348@v1: the doubles deliver the first file, and the second is the only gate on the path.
+    let installed = root.join("bulwark");
+    fs::write(root.join("gate"), PATIENT_GATE).unwrap();
+    fs::write(&installed, PATIENT_GATE).unwrap();
+    fs::set_permissions(installed, fs::Permissions::from_mode(0o755)).unwrap();
+
+    cli.args(["ssh", "fixture", "--deploy", rung]);
+    if mode == HARDENED {
+        cli.args(["--hardened", "--allow", "/fixture/**"]);
+    } else {
+        cli.args(["--auto", "deny", "--protect", "/fixture-secret"]);
+    }
+    if keys == WITH_KEYS {
+        // WO-348@v1: any well-formed public key will do, the launch only passes it on.
+        let architect = root.join("architect.pub");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let key = base64::engine::general_purpose::STANDARD.encode(key.as_bytes());
+        fs::write(&architect, key).unwrap();
+        // WO-348@v1: without root this user can give a directory to no other, so it is the worker.
+        let own_uid = unsafe { libc::geteuid() };
+        let worker_uid = if own_uid == 0 { 60000 } else { own_uid };
+        cli.args(["--worker-uid", &worker_uid.to_string()])
+            .args(["--hivebus-worker-seed-generate", "--hivebus-architect-pub"])
+            .arg(architect)
+            // WO-348@v1: keep the local record of this dispatch in the scratch directory.
+            .arg("--receipts")
+            .arg(root.join("dispatch.jsonl"))
+            // WO-348@v1: the launcher accepts a worker only if it is not the login user.
+            .env("LOGIN_UID", (worker_uid + 1).to_string());
+    } else if mode == CONSENT {
+        cli.arg("--auto-worker-uid");
+    }
+    let out = cli
+        .args(["--", "true"])
+        .env("RUN_STAGED", "yes")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{mode} {rung} {keys}: {out:?}");
+
+    let mut commands: Vec<_> = fs::read_dir(root.join("sent"))
+        .unwrap()
+        .map(|file| fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    // WO-348@v1: the files have random names, so give every report the same order.
+    commands.sort_unstable();
+    fs::remove_dir_all(root).unwrap();
+    commands
+}
+
+// WO-348@v1: the check starts with these lines; the definition that they open ends with a brace.
+const CHECK_START: &str = "login_uid=$(id -u)\nprivate_dir() {\n";
+
+// WO-348@v1: list each directory of ours that a command names but neither creates nor first checks.
+fn unguarded_dirs(command: &str) -> Vec<&str> {
+    // WO-348@v1: accept one absolute path only, neither an option before it nor a command after it.
+    fn dir_name(path: &str) -> Option<&str> {
+        if path.starts_with('/') && !path.contains(char::is_whitespace) {
+            return path.rsplit('/').next();
+        }
+        None
+    }
+
+    // WO-348@v1: one command is nothing but its mkdir, any other one tests whether that failed.
+    let alone = command.strip_prefix("mkdir -m 700 ").map(str::trim_end);
+    let mut guarded: Vec<_> = command
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("if ! mkdir -m 700 ")?
+                .strip_suffix("; then")
+        })
+        .chain(alone)
+        .filter_map(dir_name)
+        .collect();
+
+    // WO-348@v1: a check counts only at the very start, and only if its refusal ends the command.
+    let mut rest = command
+        .strip_prefix(CHECK_START)
+        .and_then(|rest| rest.split_once("\n}\n"))
+        .map_or("", |(_, rest)| rest);
+    while let Some((block, after)) = rest.split_once("\nfi\n") {
+        let check = block.strip_prefix("if ! private_dir ");
+        let Some(check) = check.and_then(|check| check.strip_suffix("\n  exit 73")) else {
+            break;
+        };
+        // WO-348@v1: a directory of ours belongs to the login user; one of the worker is not ours.
+        let checked = check.split_once(" \"$login_uid\"; then");
+        guarded.extend(checked.and_then(|(path, _)| dir_name(path)));
+        rest = after;
+    }
+
+    // WO-348@v1: look for the name alone, so no other spelling of the path hides a directory.
+    let mut dirs: Vec<_> = command
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c))
+        .filter(|word| word.starts_with("bulwark-remote-") || word.starts_with("bulwark-deploy-"))
+        .filter(|word| !guarded.contains(word))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs
+}
+
+// WO-348@v1: a remote command that names a directory of ours creates it or starts with its check.
+#[test]
+fn every_remote_command_creates_or_first_checks_its_directories() {
+    // WO-348@v1: first make sure that the rule itself finds each way to leave the check out.
+    let dir = "/tmp/bulwark-remote-1-ab";
+    let mkdir = format!("if ! mkdir -m 700 {dir}; then\n  exit 73\nfi\n");
+    let check = format!(
+        "{CHECK_START}  :\n}}\nif ! private_dir {dir} \"$login_uid\"; then\n  exit 73\nfi\n"
+    );
+    for (command, guarded) in [
+        (format!("mkdir -m 700 {dir}\n"), true),
+        (format!("{mkdir}ls {dir}\n"), true),
+        (format!("{check}ls {dir}\n"), true),
+        (format!("ls {dir}\n"), false),
+        (format!("ls {dir}\n{check}"), false),
+        (format!("mkdir -m 700 {dir}\nls {dir}\n"), false),
+        (mkdir.replace("-m 700", "-p"), false),
+        (mkdir.replace("-m 700", "-m 700 -p"), false),
+        (check.replace("exit 73", ":"), false),
+        (check.replace("\"$login_uid\";", "0;"), false),
+    ] {
+        assert_eq!(unguarded_dirs(&command).is_empty(), guarded, "{command}");
+    }
+
+    // WO-348@v1: report every command that breaks the rule instead of only the first one.
+    let mut wrong = Vec::new();
+    for (mode, keys) in [
+        (CONSENT, WITHOUT_KEYS),
+        (CONSENT, WITH_KEYS),
+        (HARDENED, WITHOUT_KEYS),
+    ] {
+        for rung in [STREAMED_RUNGS, EARLIER_RUNGS, INSTALLED_RUNG].concat() {
+            let commands = sent_commands(mode, rung, keys);
+            // WO-348@v1: a dispatch that has not sent all its commands would prove nothing.
+            for (option, name, text) in SENT_COMMANDS {
+                let sent = commands.iter().filter(|sent| sent.contains(text)).count();
+                let expected = usize::from([mode, rung, keys].contains(option));
+                assert_eq!(sent, expected, "{mode} {rung} {keys}: {name}");
+            }
+            for command in &commands {
+                let name = SENT_COMMANDS
+                    .iter()
+                    .find(|(_, _, text)| command.contains(text))
+                    .map_or("unlisted command", |(_, name, _)| *name);
+                for dir in unguarded_dirs(command) {
+                    wrong.push(format!(
+                        "{mode} {rung} {keys}: {name} uses {dir} without its check:\n{command}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // WO-222@v2: verify ownership and real launch cleanup over SSH.

@@ -1434,7 +1434,8 @@ esac
                 "streamed an unverified gate from the legacy cache"
             );
             // WO-222@v2: probe and preflight stream once each; launch reuses the staged gate.
-            assert_eq!(stream, GATE.repeat(2));
+            // WO-348@v1: superseded: the launch streams its own copy too, which makes three.
+            assert_eq!(stream, GATE.repeat(3));
             assert_eq!(
                 String::from_utf8_lossy(&out.stderr)
                     .matches("BULWARK_GATE_BINARY")
@@ -1461,9 +1462,10 @@ esac
             String::from_utf8_lossy(&out.stderr)
         );
         // WO-222@v2: only the probe and preflight consume the verified payload.
+        // WO-348@v1: superseded: the launch streams its own copy too, which makes three.
         assert_eq!(
             fs::read_to_string(fixture.0.join("stream")).unwrap(),
-            GATE.repeat(2)
+            GATE.repeat(3)
         );
         assert!(fs::symlink_metadata(fixture.legacy()).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(planted).unwrap(), PLANTED);
@@ -1537,9 +1539,10 @@ esac
         assert!(!String::from_utf8_lossy(&out.stderr).contains("BULWARK_GATE_BINARY"));
         assert!(!fixture.0.join("download-dirs").exists());
         // WO-222@v2: only the probe and preflight consume the verified payload.
+        // WO-348@v1: superseded: the launch streams its own copy too, which makes three.
         assert_eq!(
             fs::read_to_string(fixture.0.join("stream")).unwrap(),
-            GATE.repeat(2)
+            GATE.repeat(3)
         );
     }
 
@@ -1777,7 +1780,8 @@ fn deploy_rungs_preserve_foreign_entries_and_clean_up_success() {
         (asset_path, archive),
     ]));
     for rung in ["memfd", "shm", "scp", "dist"] {
-        for shape in ["dir", "link", "none"] {
+        // WO-348@v1: "replaced" gives another user the staged directory before the launch.
+        for shape in ["dir", "link", "none", "replaced"] {
             let root = scratch("exclusive-deploy-vm");
             let out = common::remote_directory_fixture(&root, true)
                 .args([
@@ -1794,6 +1798,15 @@ fn deploy_rungs_preserve_foreign_entries_and_clean_up_success() {
                 .arg(root.join("state.toml"))
                 .args(["--", "/bin/echo", "directory-fixture-agent"])
                 .env("COLLISION", shape)
+                // WO-348@v1: the doubles look for this text in the command that starts the agent.
+                .env(
+                    "REPLACE_BEFORE",
+                    if shape == "replaced" {
+                        "run --hardened"
+                    } else {
+                        ""
+                    },
+                )
                 .env(
                     "BULWARK_TEST_DIST_URL_BASE",
                     format!("http://127.0.0.1:{}", server.port),
@@ -1819,17 +1832,42 @@ fn deploy_rungs_preserve_foreign_entries_and_clean_up_success() {
                     "{rung}: {probe_dir}"
                 );
             }
+            // WO-348@v1: these launches stage a gate of their own, after the preflight's.
+            let streamed = matches!(rung, "memfd" | "shm");
             if shape == "none" {
                 assert!(out.status.success(), "{rung}: {stderr}");
                 assert!(
                     stdout.contains("directory-fixture-agent"),
                     "{rung}: {stdout}"
                 );
-                assert_eq!(paths.len(), 2, "{rung}: {log}");
+                // WO-348@v1: one more reservation, and all of them are gone as before.
+                let reserved = if streamed { 3 } else { 2 };
+                assert_eq!(paths.len(), reserved, "{rung}: {log}");
                 assert!(
                     paths.iter().all(|path| fs::symlink_metadata(path).is_err()),
                     "{rung}: {log}"
                 );
+            } else if shape == "replaced" {
+                // WO-348@v1: only a launch that needs the replaced directory is refused.
+                let combined = format!("{stdout}\n{stderr}");
+                let code = if streamed { 0 } else { 73 };
+                assert_eq!(out.status.code(), Some(code), "{rung}: {combined}");
+                let agent_ran = combined.contains("directory-fixture-agent");
+                assert_eq!(agent_ran, streamed, "{rung}: {combined}");
+                let refused = combined.contains("[bulwark] staged gate refused: ");
+                assert_eq!(refused, !streamed, "{rung}: {combined}");
+                assert!(!root.join("parent/canary-ran").exists(), "{rung}");
+                // WO-348@v1: the other user's directory is untouched, and nothing else is left.
+                let replaced = fs::read_to_string(root.join("replaced")).unwrap();
+                let replaced = Path::new(replaced.trim());
+                let owner = fs::metadata(root.join("parent/foreign")).unwrap().uid();
+                assert_ne!(owner, 0);
+                assert_eq!(fs::symlink_metadata(replaced).unwrap().uid(), owner);
+                assert_eq!(fs::read(replaced.join("sentinel")).unwrap(), b"untouched");
+                for path in paths.iter().filter(|path| **path != replaced) {
+                    assert!(fs::symlink_metadata(path).is_err(), "{rung}: {log}");
+                }
+                fs::remove_dir_all(replaced).unwrap();
             } else {
                 // WO-222@v2: a remote PTY can send refusal diagnostics on local stdout.
                 let combined = format!("{stdout}\n{stderr}");
@@ -1859,4 +1897,67 @@ fn deploy_rungs_preserve_foreign_entries_and_clean_up_success() {
         }
     }
     fs::remove_dir_all(release_dir).unwrap();
+}
+
+// WO-348@v1: the key files go only into the run directory that this launch has made.
+#[test]
+#[ignore = "needs root, ssh localhost, sudo and executable /dev/shm; VM only"]
+fn consent_writes_key_files_only_into_its_own_run_directory() {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("run-owner-vm");
+    // WO-348@v1: a program that only exits, so no outcome of this test can start a gate.
+    let payload = root.join("payload");
+    fs::write(&payload, "#!/bin/sh\nexit 0\n").unwrap();
+    // WO-348@v1: any well-formed public key will do, the launch only passes it on.
+    let architect = root.join("architect.pub");
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let key = base64::engine::general_purpose::STANDARD.encode(key.as_bytes());
+    fs::write(&architect, key).unwrap();
+    // WO-348@v1: each marker has the mode of the other key file, so a new mode shows as well.
+    let markers = [("architect.pub", 0o600), ("worker.seed", 0o644)].map(|(name, mode)| {
+        let marker = root.join(format!("marker-{name}"));
+        fs::write(&marker, "untouched").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(mode)).unwrap();
+        (name, marker, mode)
+    });
+
+    let out = common::remote_directory_fixture(&root, true)
+        .args(["ssh", TARGET, "--deploy", "shm", "--auto-worker-uid"])
+        .args(["--auto", "deny", "--protect", "/fixture/guarded"])
+        .args(["--hivebus-worker-seed-generate", "--hivebus-architect-pub"])
+        .arg(&architect)
+        .args(["--", "true"])
+        // WO-348@v1: only the two commands that write a key file contain this text.
+        .env("REPLACE_RUN_BEFORE", "sudo tee")
+        .env("BULWARK_GATE_BINARY", &payload)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let output = format!("{stdout}\n{stderr}");
+
+    // WO-348@v1: root's files behind the two links keep their content, mode and owner.
+    for (name, marker, mode) in &markers {
+        let meta = fs::symlink_metadata(marker).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"untouched", "{name}: {output}");
+        assert_eq!(meta.mode() & 0o7777, *mode, "{name}: {output}");
+        assert_eq!(meta.uid(), 0, "{name}: {output}");
+    }
+    assert!(!out.status.success(), "{output}");
+    let run = fs::read_to_string(root.join("replaced-run")).unwrap();
+    let run = Path::new(run.trim());
+    let refusal = format!("[bulwark] run directory refused: {} ", run.display());
+    assert!(output.contains(&refusal), "{output}");
+    // WO-348@v1: the refusal leaves the other owner's directory and its links in place.
+    let owner = fs::metadata(root.join("parent/foreign")).unwrap().uid();
+    assert_ne!(owner, 0);
+    assert_eq!(fs::symlink_metadata(run).unwrap().uid(), owner);
+    for (name, marker, _) in &markers {
+        let link = fs::read_link(run.join("hivebus").join(name)).unwrap();
+        assert_eq!(link, *marker, "{name}");
+    }
+    fs::remove_dir_all(run).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
