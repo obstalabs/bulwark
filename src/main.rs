@@ -1805,6 +1805,17 @@ fn build_remote_run_dir_command(remote_dir: &str) -> String {
     format!("mkdir -m 700 {remote_dir}")
 }
 
+/// The run directory, as every command after the one that made it has to check it.
+// WO-348@v1: no such script makes, writes or removes anything before this check has passed.
+fn run_dir(remote_dir: &str) -> deploy::EarlierDir<'_> {
+    deploy::EarlierDir {
+        name: "run directory",
+        path: remote_dir,
+        owner: None,
+        on_refusal: "",
+    }
+}
+
 // WO-149@v1: quote a remote integrity-state path without changing the absent case.
 fn remote_state_arg(state: Option<&Path>) -> String {
     match state {
@@ -1926,15 +1937,24 @@ fn build_gate_script(
     };
     let remote_invocation = invocation_with_worker_env(remote_invocation, &env_prefix);
     let state = remote_state_arg(state);
+    // WO-348@v1: learn from the prelude whether an earlier connection made the deploy directory.
+    let staging = deploy_cleanup_dir.map(|dir| {
+        let prelude = deploy_prelude.unwrap_or_default();
+        deploy::Staging::new(dir, prelude)
+    });
     let deploy_prelude = deploy_prelude.map(|s| format!("{s}\n")).unwrap_or_default();
     // WO-222@v2: only include a streamed directory after its mkdir succeeded.
-    let (deploy_init, cleanup_targets) = match (deploy_prelude.is_empty(), deploy_cleanup_dir) {
-        (false, Some(dir)) => (
-            "deploy_owned=\n",
-            format!("{remote_dir} ${{deploy_owned:+{dir}}}"),
-        ),
-        _ => ("", cleanup_targets(remote_dir, deploy_cleanup_dir)),
-    };
+    // WO-348@v1: and a directory from an earlier connection only after its check succeeded.
+    let deploy_init = staging.map_or("", |stage| stage.owned_init());
+    // WO-348@v1: the run directory has passed by then, so a refused staged gate takes it along.
+    let remove_run = format!(
+        "  sudo -n rm -rf {remote_dir} 2>/dev/null || rm -rf {remote_dir} 2>/dev/null || true\n"
+    );
+    let staged = staging
+        .filter(|stage| stage.earlier)
+        .map(|stage| deploy::staged_dir(stage.dir, &remove_run));
+    // WO-348@v1: cleanup tests both directories again, at the moment it removes them.
+    let remove = deploy::private_dir_removal(&cleanup_targets(remote_dir, deploy_cleanup_dir));
     // WO-258@v1: the waiver is opt-in and absent by default, so the default script
     // is byte-identical to the pre-waiver form; when set it emits one token.
     let waiver = if allow_user_writable_engine {
@@ -1955,34 +1975,45 @@ fn build_gate_script(
     // WO-192@v1: hold both FIFO ends across removal to release blocked control opens.
     // WO-192@v2: confine fatal dash opens; macOS sh hangs on command exec in EXIT traps.
     // WO-222@v2: initialize streamed directory ownership before installing cleanup.
-    format!(
+    // WO-348@v1: every refusal of the run directory comes before the trap, so it removes nothing.
+    // WO-348@v1: superseded: a taken lane is refused after the trap, which removes our directories.
+    let body = format!(
         r#"set -e
-{deploy_init}cleanup() {{
+{deploy_init}{remove}
+cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
   # WO-192@v2: confine fatal dash opens; macOS sh hangs on command exec in EXIT traps.
-  ( if [ -p {pl} ] && [ ! -h {pl} ]; then
-      exec 8<>{pl}
+  # WO-348@v1: check the run directory again before anything in it is opened or removed.
+  ( if private_dir {remote_dir} "$login_uid"; then
+      if [ -p {pl} ] && [ ! -h {pl} ]; then
+        exec 8<>{pl}
+      fi
+      if [ -p {vl} ] && [ ! -h {vl} ]; then
+        exec 9<>{vl}
+      fi
     fi
-    if [ -p {vl} ] && [ ! -h {vl} ]; then
-      exec 9<>{vl}
-    fi
-    sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
+    remove_private_dirs
   ) 2>/dev/null || true
-  sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
+  # WO-348@v1: a second pass, for the case that a failed open has ended the first one.
+  remove_private_dirs
   exit "$rc"
 }}
 trap cleanup EXIT INT TERM HUP
-[ -d {dir} ] && [ -O {dir} ] || {{ echo "[bulwark] remote run directory is missing or not owned by the login user" >&2; exit 73; }}
+# WO-348@v1: refuse a taken lane only now, so that the cleanup removes our directories.
+for lane in {pl} {vl}; do
+  if [ -e "$lane" ] || [ -h "$lane" ]; then
+    echo "[bulwark] run directory refused: $lane already exists" >&2
+    exit 73
+  fi
+done
 mkfifo -m 600 {pl} {vl}
 {deploy}{invoke} run --consent remote --host-label {hl} \
   --prompt-out {pl} --verdict-in {vl} \
   {state}{worker}{receipts}{protect}{waiver} -- {agent}
 "#,
-        dir = remote_dir,
         pl = prompt_lane,
         vl = verdict_lane,
-        cleanup = cleanup_targets,
         deploy = deploy_prelude,
         invoke = remote_invocation,
         hl = shell_quote(target),
@@ -1991,7 +2022,9 @@ mkfifo -m 600 {pl} {vl}
         protect = protect_args,
         agent = agent,
         waiver = waiver,
-    )
+    );
+    // WO-348@v1: the run directory first, then a staged gate, and only then the script above.
+    deploy::earlier_dir_command(&run_dir(remote_dir), staged.as_ref(), &body)
 }
 
 /// WO-25: build the remote script for `bulwark ssh --hardened`. Unlike the
@@ -2007,10 +2040,12 @@ fn hardened_remote_args(allow_args: &str, state: Option<&Path>, no_base_set: boo
 }
 
 // WO-222@v2: launch with the gate already staged by the Landlock preflight.
+// WO-348@v1: superseded: this script stages a streamed gate itself and checks an earlier one.
 fn build_hardened_gate_script(
     remote_dir: &str,
     remote_invocation: &str,
-    deploy_cleanup_dir: Option<&str>,
+    // WO-348@v1: the directory comes with the shell text that creates or checks it.
+    staging: Option<deploy::Staging>,
     run_args: &str,
     agent: &str,
     // WO-258@v1: opt-in waiver for a remote dev-lane engine at a user-writable path.
@@ -2019,11 +2054,22 @@ fn build_hardened_gate_script(
     // WO-222@v2: reserve the run directory before arming its cleanup.
     let create = deploy::remote_dir_create(remote_dir);
     // WO-222@v2: on refusal discard only the previously staged deployment.
-    let create = match deploy_cleanup_dir {
-        Some(dir) => format!("(\n{create}\n) || {{ rm -rf {dir} 2>/dev/null || true; exit 73; }}"),
-        None => create,
+    // WO-348@v1: and only if it still is that deployment; a streamed one does not exist yet.
+    let create = match staging {
+        Some(stage) if stage.earlier => format!(
+            "(\n{create}\n) || {{\nrm -rf {} 2>/dev/null || true\nexit 73\n}}",
+            stage.dir
+        ),
+        _ => create,
     };
-    let cleanup_targets = cleanup_targets(remote_dir, deploy_cleanup_dir);
+    // WO-348@v1: an inherited flag must not arm the cleanup of a directory that is not checked.
+    let (deploy_init, deploy_prelude) = match staging {
+        Some(stage) => (stage.owned_init(), format!("{}\n", stage.prelude)),
+        None => ("", String::new()),
+    };
+    // WO-348@v1: cleanup tests both directories again, at the moment it removes them.
+    let remove =
+        deploy::private_dir_removal(&cleanup_targets(remote_dir, staging.map(|stage| stage.dir)));
     // WO-258@v1: emit the waiver token only when requested, so the default script
     // stays unchanged.
     let waiver = if allow_user_writable_engine {
@@ -2031,70 +2077,78 @@ fn build_hardened_gate_script(
     } else {
         ""
     };
-    format!(
-        r#"set -e
-{create}
+    // WO-348@v1: nothing runs between the staging or the check and the gate.
+    let body = format!(
+        r#"{deploy_init}{create}
+{remove}
 cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
-  sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
+  remove_private_dirs
   exit "$rc"
 }}
 trap cleanup EXIT INT TERM HUP
-{invoke} run --hardened {args}{waiver} -- {agent}
+{deploy_prelude}{invoke} run --hardened {args}{waiver} -- {agent}
 "#,
-        cleanup = cleanup_targets,
         invoke = remote_invocation,
         args = run_args,
         agent = agent,
         // WO-258@v1: the {waiver} token above and this matching arg join the opt-in waiver into the run line.
         waiver = waiver,
-    )
+    );
+    // WO-348@v1: an earlier gate's directory is checked before this script does anything.
+    deploy::staged_command(staging, &body)
 }
 
 // WO-85@v1: run Landlock preflight through the selected streamed deployment.
 // WO-87@v1: clean a streamed deployment when preflight fails.
 // WO-222@v2: a streamed preflight may clean only its own deployment.
+// WO-348@v1: a streamed copy goes with every preflight, an earlier gate only with a failed one.
 fn build_hardened_preflight_script(
     remote_invocation: &str,
-    deploy_prelude: Option<&str>,
-    deploy_cleanup_dir: Option<&str>,
+    // WO-348@v1: absent for an installed gate, which needs neither staging nor cleanup.
+    staging: Option<deploy::Staging>,
 ) -> String {
-    // WO-222@v2: cleanup needs mkdir confirmation only for streamed deployments.
-    let deploy_init = if deploy_prelude.is_some() {
-        "deploy_owned=\n"
-    } else {
-        "deploy_owned=1\n"
+    let Some(stage) = staging else {
+        return format!("set -e\n{remote_invocation} landlock-check\n");
     };
-    let deploy_prelude = deploy_prelude.map(|s| format!("{s}\n")).unwrap_or_default();
-    match deploy_cleanup_dir {
-        Some(cleanup_dir) => format!(
-            r#"set -e
-{deploy_init}cleanup_on_failure() {{
+    // WO-222@v2: cleanup needs mkdir confirmation only for streamed deployments.
+    // WO-348@v1: superseded: an earlier directory needs its check before any cleanup too.
+    let only_failed = if stage.earlier {
+        r#"[ "$rc" -ne 0 ] && "#
+    } else {
+        ""
+    };
+    // WO-348@v1: no command here needs sudo, the login user owns all that it may remove.
+    let body = format!(
+        r#"{deploy_init}{remove}
+cleanup() {{
   rc=$?
   trap - EXIT INT TERM HUP
-  if [ "$rc" -ne 0 ]; then
-    if [ -n "$deploy_owned" ]; then
-      sudo -n rm -rf {cleanup} 2>/dev/null || rm -rf {cleanup} 2>/dev/null || true
-    fi
+  if {only_failed}[ -n "$deploy_owned" ]; then
+    # WO-348@v1: this checks the directory again, before anything in it is removed.
+    remove_private_dirs
   fi
   exit "$rc"
 }}
-trap cleanup_on_failure EXIT INT TERM HUP
-{deploy}{invoke} landlock-check
+trap cleanup EXIT INT TERM HUP
+{prelude}
+{remote_invocation} landlock-check
 "#,
-            cleanup = cleanup_dir,
-            deploy = deploy_prelude,
-            invoke = remote_invocation,
-        ),
-        None => format!("set -e\n{deploy_prelude}{remote_invocation} landlock-check\n"),
-    }
+        // WO-348@v1: an earlier directory has passed its check by then, a new one is not made yet.
+        deploy_init = stage.owned_init(),
+        remove = deploy::plain_dir_removal(stage.dir),
+        prelude = stage.prelude,
+    );
+    // WO-348@v1: like the launch, it starts with the check of an earlier gate's directory.
+    deploy::staged_command(staging, &body)
 }
 
 // WO-87@v1: collect remote artifacts that teardown must remove together.
 fn cleanup_targets(remote_dir: &str, deploy_cleanup_dir: Option<&str>) -> String {
     match deploy_cleanup_dir {
-        Some(dir) => format!("{remote_dir} {dir}"),
+        // WO-348@v1: name the deploy directory only once this script has created or checked it.
+        Some(dir) => format!("{remote_dir} ${{deploy_owned:+{dir}}}"),
         None => remote_dir.to_string(),
     }
 }
@@ -2432,11 +2486,25 @@ const REMOTE_CONTROL_EXIT_GRACE: Duration = Duration::from_secs(2);
 // WO-333@v1: allow the remote stop bound plus five seconds for cleanup after clean prompt EOF.
 const REMOTE_RESULT_WAIT_BOUND: Duration = Duration::from_secs(REMOTE_STOP_BOUND.as_secs() + 5);
 
+/// Build the command of one lane: check the run directory, wait for the FIFO in it,
+/// then run `open`, the shell text that opens the lane.
 // WO-182@v1: make a missing or non-FIFO remote lane a terminal launcher error.
-fn build_remote_lane_wait(fifo: &str, attempts: u16, interval: &str) -> String {
+// WO-348@v1: it returns the whole command, so a lane is neither sought nor opened before the check.
+fn build_remote_lane_wait(fifo: &str, attempts: u16, interval: &str, open: &str) -> String {
+    let remote_dir = fifo.rsplit_once('/').expect("absolute remote lane").0;
+    // WO-348@v1: a finished run leaves no directory, so wait as for a lane until its result is in.
+    let wait_if_gone = format!(
+        r#"  i=0
+  while [ "$dir_entry" = missing ] && [ "$i" -lt {attempts} ]; do
+    i=$((i + 1))
+    sleep {interval}
+  done
+"#
+    );
     let fifo = shell_quote(fifo);
     let absent_code = REMOTE_LANE_ABSENT_EXIT_CODE;
-    format!(
+    // WO-348@v1: all of this runs only after the run directory has passed.
+    let body = format!(
         r#"# WO-182@v1: bound FIFO discovery and refuse absence after the deadline.
 i=0
 while [ "$i" -lt {attempts} ]; do
@@ -2445,29 +2513,38 @@ while [ "$i" -lt {attempts} ]; do
   sleep {interval}
 done
 # WO-182@v1: stop instead of letting a following command create or miss the lane.
-[ -p {fifo} ] || {{ echo "[bulwark] remote FIFO did not appear: {fifo}" >&2; exit {absent_code}; }}"#
-    )
+[ -p {fifo} ] || {{ echo "[bulwark] remote FIFO did not appear: {fifo}" >&2; exit {absent_code}; }}
+{open}"#
+    );
+    // WO-348@v1: both lanes refuse the run directory in the same words as the gate.
+    let dir = deploy::EarlierDir {
+        on_refusal: &wait_if_gone,
+        ..run_dir(remote_dir)
+    };
+    deploy::earlier_dir_command(&dir, None, &body)
 }
 
 // WO-182@v1: read prompts only after the existing FIFO passes the bounded wait.
 fn build_remote_prompt_reader(fifo: &str, attempts: u16, interval: &str) -> String {
-    format!(
-        "{}\n# WO-182@v1: stream only the verified existing prompt FIFO.\nexec cat {}",
-        build_remote_lane_wait(fifo, attempts, interval),
+    // WO-348@v1: hand over only the open; the check and the wait come before it.
+    let open = format!(
+        "# WO-182@v1: stream only the verified existing prompt FIFO.\nexec cat {}",
         shell_quote(fifo)
-    )
+    );
+    build_remote_lane_wait(fifo, attempts, interval, &open)
 }
 
 // WO-182@v1: stream verdicts through an existing FIFO without O_CREAT redirection.
 fn build_remote_verdict_writer(fifo: &str, attempts: u16, interval: &str) -> String {
     // WO-182@v1: GNU dd spells the no-create conversion as conv=nocreat.
-    format!(
-        "{}\n# WO-182@v1: GNU dd accepts nocreat as a conversion, preserving fail-closed removal.\n\
+    // WO-348@v1: hand over only the open; the check and the wait come before it.
+    let open = format!(
+        "# WO-182@v1: GNU dd accepts nocreat as a conversion, preserving fail-closed removal.\n\
          while IFS= read -r l; do printf '%s\\n' \"$l\"; done | \
          dd bs=1 of={} conv=nocreat status=none",
-        build_remote_lane_wait(fifo, attempts, interval),
         shell_quote(fifo)
-    )
+    );
+    build_remote_lane_wait(fifo, attempts, interval, &open)
 }
 
 // WO-182@v1: reap every SSH session before returning any control-watch failure.
@@ -2496,6 +2573,8 @@ fn wait_remote_gate_and_controls(
     // WO-333@v1: retain the first ordinary lane exit and independently track clean prompt EOF.
     let mut pending_exit = None;
     let mut result_deadline = None;
+    // WO-348@v1: a lane that refuses the run directory fails the launch, also after a clean result.
+    let mut refused_lane = None;
 
     // WO-333@v1: route every failure through transport reaping and the final stop check.
     let failure = 'watch: loop {
@@ -2526,6 +2605,10 @@ fn wait_remote_gate_and_controls(
                     "remote {lane} lane closed before the gate (status {status})"
                 );
             }
+            // WO-348@v1: keep the refusal, and leave the gate the usual grace to report its own.
+            if status.code() == Some(deploy::DIR_REFUSED_EXIT_CODE) {
+                refused_lane.get_or_insert((lane, status));
+            }
             // WO-333@v1: only prompt EOF can replace the short grace with the result wait.
             if lane == "prompt" && status.success() {
                 result_deadline
@@ -2546,6 +2629,12 @@ fn wait_remote_gate_and_controls(
             if SSH_STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
                 stop_remote_gate_and_controls(gate, prompt_reader, verdict_writer);
                 return Ok(None);
+            }
+            // WO-348@v1: a failed gate keeps its code; a success does not outweigh a refused lane.
+            if let Some((lane, refusal)) = refused_lane.filter(|_| status.success()) {
+                break anyhow::anyhow!(
+                    "remote {lane} lane closed before the gate (status {refusal})"
+                );
             }
             return Ok(Some(status));
         }
@@ -3037,16 +3126,19 @@ fn cmd_ssh_hardened(
     let run_id = std::process::id();
     // WO-222@v2: allocate an independent deployment directory name.
     let deploy_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
+    // WO-348@v1: the preflight and the launch each stage the gate in a directory of their own.
+    let preflight_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
     // WO-222@v2: reserve distinct random material for the hardened run path.
     let run_dir_id = format!("{run_id}-{}", deploy::remote_dir_token()?);
     let remote_bulwark = deploy::resolve_remote_bulwark(target, deploy_mode, &deploy_id)?;
-    let check_script = build_hardened_preflight_script(
-        remote_bulwark.plain_invocation(),
-        remote_bulwark.prelude(),
-        remote_bulwark.cleanup_dir(),
-    );
+    // WO-348@v1: only a streamed gate is staged twice, any other is checked where it is.
+    let preflight_copy = remote_bulwark.preflight_copy(&preflight_id);
+    let preflight = preflight_copy.as_ref().unwrap_or(&remote_bulwark);
+    let check_script =
+        build_hardened_preflight_script(preflight.plain_invocation(), preflight.staging());
     // WO-332@v1: rewind the same gate for preflight and final launch.
     // WO-222@v2: keep the staged gate for launch after preflight succeeds.
+    // WO-348@v1: superseded: a streamed gate is sent again, only an scp or dist gate is kept.
     let check =
         run_remote_script_status(target, &check_script, remote_bulwark.open_payload()?, false)
             .with_context(|| format!("cannot ssh to {target} for the Landlock preflight"))?;
@@ -3079,10 +3171,11 @@ fn cmd_ssh_hardened(
     let run_args = hardened_remote_args(&allow_args, state, no_base_set);
 
     // WO-222@v2: launch using the directory already populated by preflight.
+    // WO-348@v1: superseded: stage or check the gate in the connection that starts it with sudo.
     let remote_script = build_hardened_gate_script(
         &remote_dir,
         remote_bulwark.gate_invocation(),
-        remote_bulwark.cleanup_dir(),
+        remote_bulwark.staging(),
         &run_args,
         &agent,
         allow_user_writable_engine,
@@ -3099,7 +3192,8 @@ fn cmd_ssh_hardened(
         &remote_script,
         // WO-332@v1: stream the open payload without a local download path.
         // WO-222@v2: use the existing staged gate and preserve the rung's tty policy.
-        None,
+        // WO-348@v1: superseded: stdin carries a streamed gate and ends with it, without a tty.
+        remote_bulwark.open_payload()?,
         !remote_bulwark.needs_binary_stdin(),
     )?;
 
@@ -3115,12 +3209,59 @@ struct HivebusPlaced {
 }
 
 // WO-153@v1: create the HiveBus directory exclusively inside the reserved run path.
-fn build_hivebus_dir_command(hb_dir: &str, worker_uid: Option<u32>) -> String {
+// WO-348@v1: and only while that path still is the directory that an earlier connection made.
+fn build_hivebus_dir_command(remote_dir: &str, worker_uid: Option<u32>) -> String {
+    let hb_dir = format!("{remote_dir}/hivebus");
     let chown_dir = match worker_uid {
         Some(uid) => format!(" && sudo chown {uid} {hb_dir}"),
         None => String::new(),
     };
-    format!("sudo mkdir {hb_dir} && sudo chmod 0700 {hb_dir}{chown_dir}")
+    // WO-348@v1: a taken name, a link included, is refused by name like every other refusal.
+    let body = format!(
+        r#"if ! sudo mkdir {hb_dir}; then
+  echo "[bulwark] could not exclusively create remote dir {hb_dir}" >&2
+  exit 73
+fi
+sudo chmod 0700 {hb_dir}{chown_dir}"#
+    );
+    // WO-348@v1: the builder checks the run directory before the first command with sudo.
+    deploy::earlier_dir_command(&run_dir(remote_dir), None, &body)
+}
+
+/// The script that writes stdin to the new file `name` in the hivebus directory.
+/// That directory has to belong to the worker uid, or to root without one. The
+/// file goes to `owner`, or stays with root.
+// WO-348@v1: both key files take one path, so neither is written before every check has passed.
+fn build_hivebus_file_command(
+    remote_dir: &str,
+    worker_uid: Option<u32>,
+    name: &str,
+    mode: &str,
+    owner: Option<u32>,
+) -> String {
+    let hb_dir = format!("{remote_dir}/hivebus");
+    let path = format!("{hb_dir}/{name}");
+    let chown_file = match owner {
+        Some(uid) => format!(" && sudo chown {uid} {path}"),
+        None => String::new(),
+    };
+    // WO-348@v1: go on only if sudo confirms that the name is free; stdin is left for the write.
+    let body = format!(
+        r#"if ! sudo test ! -e {path} </dev/null || ! sudo test ! -h {path} </dev/null; then
+  echo "[bulwark] hivebus file refused: {path} already exists or cannot be checked" >&2
+  exit 73
+fi
+sudo tee {path} >/dev/null && sudo chmod {mode} {path}{chown_file}"#
+    );
+    let hivebus_dir = deploy::EarlierDir {
+        name: "hivebus directory",
+        path: &hb_dir,
+        // WO-348@v1: this is the owner that the directory got when it was created.
+        owner: Some(worker_uid.unwrap_or(0)),
+        on_refusal: "",
+    };
+    // WO-348@v1: the builder checks the run directory first and then the one inside it.
+    deploy::earlier_dir_command(&run_dir(remote_dir), Some(&hivebus_dir), &body)
 }
 
 /// WO-29: place hivebus key material on the remote under `{remote_dir}/hivebus/`,
@@ -3138,10 +3279,6 @@ fn place_hivebus_material(
     hivebus: HivebusDispatch,
     worker_uid: Option<u32>,
 ) -> Result<HivebusPlaced> {
-    let hb_dir = format!("{remote_dir}/hivebus");
-    let seed_path = format!("{hb_dir}/worker.seed");
-    let arch_path = format!("{hb_dir}/architect.pub");
-
     // Load + validate the architect public key locally first, so a bad key fails
     // the dispatch before we touch the remote.
     let architect = match hivebus.architect_pub {
@@ -3165,9 +3302,10 @@ fn place_hivebus_material(
     // create the hivebus dir (0700) before placing files in it. When the worker
     // is dropped to a uid, chown the dir to it so the unprivileged agent can
     // traverse in and read its seed; otherwise it stays root-owned as today.
+    // WO-348@v1: the script takes the run directory, because it checks that one first.
     run_remote_quiet(
         target,
-        &build_hivebus_dir_command(&hb_dir, worker_uid),
+        &build_hivebus_dir_command(remote_dir, worker_uid),
         None,
     )
     .context("create remote hivebus dir")?;
@@ -3176,7 +3314,8 @@ fn place_hivebus_material(
     if let Some(a) = &architect {
         run_remote_quiet(
             target,
-            &format!("sudo tee {arch_path} >/dev/null && sudo chmod 0644 {arch_path}"),
+            // WO-348@v1: this file stays root's, also in a directory of the worker uid.
+            &build_hivebus_file_command(remote_dir, worker_uid, "architect.pub", "0644", None),
             Some(&a.public_base64()),
         )
         .context("place architect pubkey on remote")?;
@@ -3187,13 +3326,10 @@ fn place_hivebus_material(
     // uid is set, chown the seed to it (same 0600) so the dropped agent reads its
     // own key; otherwise root-owned as today (WO-45 forward-compat: one chown).
     if let Some(w) = &worker {
-        let chown_seed = match worker_uid {
-            Some(uid) => format!(" && sudo chown {uid} {seed_path}"),
-            None => String::new(),
-        };
         run_remote_quiet(
             target,
-            &format!("sudo tee {seed_path} >/dev/null && sudo chmod 0600 {seed_path}{chown_seed}"),
+            // WO-348@v1: the file gets the owner of its directory, as before.
+            &build_hivebus_file_command(remote_dir, worker_uid, "worker.seed", "0600", worker_uid),
             Some(&w.seed_base64()),
         )
         .context("place worker seed on remote")?;
@@ -6894,24 +7030,56 @@ mod tests {
             // WO-317: keep this fixture focused on the existing script behavior.
             None,
         );
-        let expected = "set -e\n\
+        // WO-348@v1: pin the check here in full; it comes first and the cleanup asks it again.
+        let expected = "login_uid=$(id -u)\n\
+private_dir() {\n  \
+dir_entry=$(stat -c '%A uid %u' \"$1\" 2>/dev/null || stat -f '%Sp uid %u' \"$1\" 2>/dev/null) || dir_entry=missing\n  \
+case \"$dir_entry\" in\n    \
+\"drwx------ uid $2\"|\"drwx--S--- uid $2\") return 0 ;;\n  \
+esac\n  \
+return 1\n\
+}\n\
+if ! private_dir /tmp/bulwark-remote-42 \"$login_uid\"; then\n  \
+echo \"[bulwark] run directory refused: /tmp/bulwark-remote-42 is not a directory of the login user with mode 0700 (found: $dir_entry)\" >&2\n  \
+exit 73\n\
+fi\n\
+set -e\n\
+remove_private_dirs() {\n  \
+for dir in /tmp/bulwark-remote-42; do\n    \
+if private_dir \"$dir\" \"$login_uid\"; then\n      \
+sudo -n rm -rf \"$dir\" 2>/dev/null || rm -rf \"$dir\" 2>/dev/null || true\n    \
+elif [ \"$dir_entry\" != missing ]; then\n      \
+echo \"[bulwark] cleanup skipped: $dir is not a directory of the login user with mode 0700 (found: $dir_entry)\" >&2 || true\n    \
+fi\n  \
+done\n\
+}\n\
 cleanup() {\n  \
 rc=$?\n  \
 trap - EXIT INT TERM HUP\n  \
 # WO-192@v2: confine fatal dash opens; macOS sh hangs on command exec in EXIT traps.\n  \
-( if [ -p /tmp/bulwark-remote-42/prompts ] && [ ! -h /tmp/bulwark-remote-42/prompts ]; then\n      \
-exec 8<>/tmp/bulwark-remote-42/prompts\n    \
+# WO-348@v1: check the run directory again before anything in it is opened or removed.\n  \
+( if private_dir /tmp/bulwark-remote-42 \"$login_uid\"; then\n      \
+if [ -p /tmp/bulwark-remote-42/prompts ] && [ ! -h /tmp/bulwark-remote-42/prompts ]; then\n        \
+exec 8<>/tmp/bulwark-remote-42/prompts\n      \
+fi\n      \
+if [ -p /tmp/bulwark-remote-42/verdicts ] && [ ! -h /tmp/bulwark-remote-42/verdicts ]; then\n        \
+exec 9<>/tmp/bulwark-remote-42/verdicts\n      \
 fi\n    \
-if [ -p /tmp/bulwark-remote-42/verdicts ] && [ ! -h /tmp/bulwark-remote-42/verdicts ]; then\n      \
-exec 9<>/tmp/bulwark-remote-42/verdicts\n    \
 fi\n    \
-sudo -n rm -rf /tmp/bulwark-remote-42 2>/dev/null || rm -rf /tmp/bulwark-remote-42 2>/dev/null || true\n  \
+remove_private_dirs\n  \
 ) 2>/dev/null || true\n  \
-sudo -n rm -rf /tmp/bulwark-remote-42 2>/dev/null || rm -rf /tmp/bulwark-remote-42 2>/dev/null || true\n  \
+# WO-348@v1: a second pass, for the case that a failed open has ended the first one.\n  \
+remove_private_dirs\n  \
 exit \"$rc\"\n\
 }\n\
 trap cleanup EXIT INT TERM HUP\n\
-[ -d /tmp/bulwark-remote-42 ] && [ -O /tmp/bulwark-remote-42 ] || { echo \"[bulwark] remote run directory is missing or not owned by the login user\" >&2; exit 73; }\n\
+# WO-348@v1: refuse a taken lane only now, so that the cleanup removes our directories.\n\
+for lane in /tmp/bulwark-remote-42/prompts /tmp/bulwark-remote-42/verdicts; do\n  \
+if [ -e \"$lane\" ] || [ -h \"$lane\" ]; then\n    \
+echo \"[bulwark] run directory refused: $lane already exists\" >&2\n    \
+exit 73\n  \
+fi\n\
+done\n\
 mkfifo -m 600 /tmp/bulwark-remote-42/prompts /tmp/bulwark-remote-42/verdicts\n\
 sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\n  \
 --prompt-out /tmp/bulwark-remote-42/prompts --verdict-in /tmp/bulwark-remote-42/verdicts \\\n  \
@@ -7044,8 +7212,13 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             !script.contains(&format!("\nmkdir {remote_dir}\n")),
             "the launch script must not recreate the precreated run directory:\n{script}"
         );
+        // WO-348@v1: the check is the first thing the script does, so nothing can come before it.
+        let check = format!(
+            "{}\nif ! private_dir {remote_dir} \"$login_uid\"; then\n",
+            deploy::PRIVATE_DIR
+        );
         assert!(
-            script.contains(&format!("[ -d {remote_dir} ] && [ -O {remote_dir} ]")),
+            script.starts_with(&check),
             "the launch script must reject a missing or foreign-owned run directory:\n{script}"
         );
         assert_eq!(
@@ -7065,7 +7238,8 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
     fn hivebus_setup_creates_each_directory_once_without_mkdir_p() {
         let remote_dir = "/tmp/bulwark-remote-42";
         let run_dir = build_remote_run_dir_command(remote_dir);
-        let hivebus_dir = build_hivebus_dir_command("/tmp/bulwark-remote-42/hivebus", Some(1000));
+        // WO-348@v1: the command names the hivebus directory itself, inside the one it checks.
+        let hivebus_dir = build_hivebus_dir_command(remote_dir, Some(1000));
         let script = build_gate_script(
             remote_dir,
             "/tmp/bulwark-remote-42/prompts",
@@ -7090,11 +7264,22 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
             1,
             "the run directory must be created exactly once:\n{sequence}"
         );
+        // WO-348@v1: the check of the run directory comes before the first command with sudo.
         assert_eq!(
             hivebus_dir,
-            "sudo mkdir /tmp/bulwark-remote-42/hivebus && sudo chmod 0700 \
-             /tmp/bulwark-remote-42/hivebus && sudo chown 1000 \
-             /tmp/bulwark-remote-42/hivebus"
+            format!(
+                "{}\n\
+if ! private_dir /tmp/bulwark-remote-42 \"$login_uid\"; then\n  \
+echo \"[bulwark] run directory refused: /tmp/bulwark-remote-42 is not a directory of the login user with mode 0700 (found: $dir_entry)\" >&2\n  \
+exit 73\n\
+fi\n\
+if ! sudo mkdir /tmp/bulwark-remote-42/hivebus; then\n  \
+echo \"[bulwark] could not exclusively create remote dir /tmp/bulwark-remote-42/hivebus\" >&2\n  \
+exit 73\n\
+fi\n\
+sudo chmod 0700 /tmp/bulwark-remote-42/hivebus && sudo chown 1000 /tmp/bulwark-remote-42/hivebus",
+                deploy::PRIVATE_DIR
+            )
         );
         assert!(
             !hivebus_dir.contains("mkdir -p"),
@@ -7443,16 +7628,21 @@ sudo /usr/local/bin/bulwark run --consent remote --host-label 'nullbot@host' \\\
         );
         // WO-222@v2: the private exclusive mkdir must precede the cleanup trap.
         let create = deploy::remote_dir_create("/tmp/bulwark-remote-7");
-        let expected = format!("set -e\n{create}\n\
+        // WO-348@v1: the consent test pins both of these texts in full; here their place counts.
+        let private_dir = deploy::PRIVATE_DIR;
+        let remove = deploy::private_dir_removal("/tmp/bulwark-remote-7");
+        let expected = format!(
+            "set -e\n{private_dir}\n{create}\n{remove}\n\
 cleanup() {{\n  \
 rc=$?\n  \
 trap - EXIT INT TERM HUP\n  \
-sudo -n rm -rf /tmp/bulwark-remote-7 2>/dev/null || rm -rf /tmp/bulwark-remote-7 2>/dev/null || true\n  \
+remove_private_dirs\n  \
 exit \"$rc\"\n\
 }}\n\
 trap cleanup EXIT INT TERM HUP\n\
 sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
-");
+"
+        );
         assert_eq!(script, expected, "hardened script bytes must not drift");
         assert!(!script.contains("mkfifo"), "hardened: no FIFOs");
         assert!(!script.contains("--consent"), "hardened: no consent mode");
@@ -7465,20 +7655,920 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
     fn hardened_preflight_cleans_deploy_dir_only_on_failure() {
         let script = build_hardened_preflight_script(
             "/dev/shm/bulwark-deploy-x/bulwark-loader __memfd-exec bulwark",
-            Some("mkdir -m 700 /dev/shm/bulwark-deploy-x\ndeploy_owned=1\ncat > /dev/shm/bulwark-deploy-x/bulwark-loader\nchmod 700 /dev/shm/bulwark-deploy-x/bulwark-loader"),
-            Some("/dev/shm/bulwark-deploy-x"),
+            // WO-348@v1: only a gate from an earlier connection outlives a passed preflight.
+            Some(deploy::Staging {
+                dir: "/dev/shm/bulwark-deploy-x",
+                prelude: "mkdir -m 700 /dev/shm/bulwark-deploy-x\ndeploy_owned=1\ncat > /dev/shm/bulwark-deploy-x/bulwark-loader\nchmod 700 /dev/shm/bulwark-deploy-x/bulwark-loader",
+                earlier: true,
+            }),
         );
-        assert!(script.contains("cleanup_on_failure()"));
-        assert!(script.contains("if [ \"$rc\" -ne 0 ]; then"));
-        assert!(script.contains("rm -rf /dev/shm/bulwark-deploy-x"));
+        // WO-348@v1: a failure is one condition, a created or checked directory is the other.
+        assert!(script.contains("cleanup()"));
+        assert!(script.contains("if [ \"$rc\" -ne 0 ] && [ -n \"$deploy_owned\" ]; then"));
+        // WO-348@v1: the removal takes the directory from this list and checks it once more.
+        assert!(script.contains("for dir in /dev/shm/bulwark-deploy-x; do"));
         assert!(script.contains("landlock-check"));
         assert!(
-            script
-                .find("trap cleanup_on_failure EXIT INT TERM HUP")
-                .unwrap()
+            script.find("trap cleanup EXIT INT TERM HUP").unwrap()
                 < script.find("landlock-check").unwrap(),
             "preflight cleanup trap must exist before landlock-check:\n{script}"
         );
+    }
+
+    // WO-348@v1: the launch needs only a gate that an earlier connection staged and that passed.
+    #[test]
+    fn hardened_preflight_keeps_only_an_earlier_gate_that_passed() {
+        let scratch = test_scratch_dir("wo348-preflight");
+        let dir = scratch.join("stage");
+        for (earlier, code, kept) in [
+            (true, 0, true),
+            (true, 3, false),
+            (false, 0, false),
+            (false, 3, false),
+        ] {
+            // WO-348@v1: an earlier gate's directory is there first, any other the script makes.
+            let _ = std::fs::remove_dir_all(&dir);
+            let create = format!("mkdir -m 700 {}", dir.display());
+            let (before, staging) = if earlier {
+                (create.as_str(), ":")
+            } else {
+                (":", create.as_str())
+            };
+            // WO-348@v1: stand in for the staging or the check, and for the kernel's answer.
+            let prelude = format!("{staging}\ndeploy_owned=1\ngate() {{ return {code}; }}");
+            let script = build_hardened_preflight_script(
+                "gate",
+                Some(deploy::Staging {
+                    dir: dir.to_str().unwrap(),
+                    prelude: &prelude,
+                    earlier,
+                }),
+            );
+            // WO-348@v1: what the earlier connection did comes before the script.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{before}\n{script}")])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(code), "earlier={earlier}:\n{script}");
+            assert_eq!(dir.exists(), kept, "earlier={earlier}:\n{script}");
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: each script that uses an scp or dist gate refuses it once it has changed.
+    #[test]
+    fn remote_scripts_refuse_a_staged_gate_that_changed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // WO-348@v1: a unit test has no sudo, so run what the script hands to it.
+        const SUDO: &str = r#"sudo() { [ "$1" != -n ] || shift; "$@"; }"#;
+        // WO-348@v1: only root can give a directory away, so report another owner instead.
+        // WO-348@v1: and only for this one, since the run directory passes the same test.
+        const OTHER_OWNER: &str = r#"stat() {
+  case "$2 $3" in "%A uid %u $stage") echo "drwx------ uid 4242" ;; *) command stat "$@" ;; esac
+}"#;
+        // WO-348@v1: nothing changes on disk here; the loop below answers the program's owner test.
+        const OTHER_PROGRAM_OWNER: &str = ": the program belongs to someone else";
+        // WO-348@v1: refuse the GNU options, so that every platform reads the BSD spelling.
+        const BSD_STAT: &str = r#"stat() {
+  case "$1" in -f) echo "drwx------ uid $(id -u)" ;; -Lf) echo 1777 ;; *) return 1 ;; esac
+}"#;
+        // WO-348@v1: what changed, what the refusal says, and whether the directory is left alone.
+        let cases = [
+            (":", None, false),
+            (BSD_STAT, None, false),
+            ("chmod 2700 $stage", None, false),
+            (
+                "mv $stage $stage.moved; ln -s $stage.moved $stage",
+                Some("(found: l"),
+                true,
+            ),
+            ("chmod 755 $stage", Some("(found: drwxr-xr-x uid "), true),
+            (OTHER_OWNER, Some("(found: drwx------ uid 4242)"), true),
+            ("rm -r $stage", Some("(found: missing)"), false),
+            ("rm $program", Some("is not a regular file"), false),
+            (
+                "mv $program $stage/moved; ln -s $stage/moved $program",
+                Some("is not a regular file"),
+                false,
+            ),
+            // WO-348@v1: the directory passes, so the owner test alone has to refuse the program.
+            (
+                OTHER_PROGRAM_OWNER,
+                Some("is not a regular file of the login user"),
+                false,
+            ),
+        ];
+
+        let scratch = test_scratch_dir("wo348-staged-gate");
+        // WO-348@v1: the run directory's parent has to pass its check under any umask.
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = scratch.display();
+        let run = format!("{root}/run");
+        let stage = format!("{root}/stage");
+        let marker = scratch.join("marker");
+        let sh = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .output()
+                .unwrap()
+        };
+        for (source, file) in [
+            (deploy::DeploySource::Scp, "bulwark"),
+            (deploy::DeploySource::Dist, "unpacked/bulwark"),
+        ] {
+            // WO-348@v1: take the check from the plan that the launcher uses.
+            let program = format!("{stage}/{file}");
+            let plan = deploy::path_remote(source, program.clone(), Some(stage.clone()));
+            let scripts = [
+                (
+                    "consent",
+                    build_gate_script(
+                        &run,
+                        &format!("{run}/prompts"),
+                        &format!("{run}/verdicts"),
+                        plan.gate_invocation(),
+                        plan.prelude(),
+                        plan.cleanup_dir(),
+                        "fixture.invalid",
+                        "--protect '/x'",
+                        None,
+                        None,
+                        "'agent'",
+                        false,
+                        None,
+                    ),
+                ),
+                (
+                    "hardened",
+                    build_hardened_gate_script(
+                        &run,
+                        plan.gate_invocation(),
+                        plan.staging(),
+                        "--allow '/x'",
+                        "'agent'",
+                        false,
+                    ),
+                ),
+                (
+                    "preflight",
+                    build_hardened_preflight_script(plan.plain_invocation(), plan.staging()),
+                ),
+            ];
+            for (mode, script) in &scripts {
+                for (change, refusal, left) in cases {
+                    // WO-348@v1: stage in another process, as the earlier connection does.
+                    let staged = sh(&format!(
+                        r#"set -e
+rm -rf {run} {stage} {stage}.moved {marker}
+[ {mode} != consent ] || mkdir -m 700 {run}
+mkdir -m 700 {stage}
+mkdir {stage}/unpacked
+printf '#!/bin/sh\necho ran > {marker}\n' > {program}
+chmod 755 {program}"#,
+                        marker = marker.display()
+                    ));
+                    assert!(staged.status.success(), "{staged:?}");
+                    // WO-348@v1: a script without that owner test stays as is and starts it.
+                    let script = if change == OTHER_PROGRAM_OWNER {
+                        script.replace(&format!("[ ! -O {program} ]"), "true")
+                    } else {
+                        script.clone()
+                    };
+                    let output = sh(&format!(
+                        "stage={stage}\nprogram={program}\n{SUDO}\n{change}\n{script}"
+                    ));
+
+                    // WO-348@v1: a refusal has its own exit code, and the program never starts.
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let case = format!("{mode} {file} after `{change}`: {stderr}");
+                    let expected = if refusal.is_some() { 73 } else { 0 };
+                    assert_eq!(output.status.code(), Some(expected), "{case}");
+                    assert_eq!(marker.exists(), refusal.is_none(), "{case}");
+                    // WO-348@v1: the refusal names the path and what it found there.
+                    let named = stderr.contains(&format!("staged gate refused: {stage}"));
+                    assert_eq!(named, refusal.is_some(), "{case}");
+                    assert!(stderr.contains(refusal.unwrap_or_default()), "{case}");
+                    // WO-348@v1: remove only a directory that passed, and keep it for the launch.
+                    let kept = left || (refusal.is_none() && *mode == "preflight");
+                    let present = Path::new(&stage).symlink_metadata().is_ok();
+                    assert_eq!(present, kept, "{case}");
+                    assert!(!Path::new(&run).exists(), "{case}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: a taken run name must not make the launch remove what it has not checked.
+    #[test]
+    fn hardened_run_refusal_removes_only_an_unchanged_staged_gate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (stage_mode, left) in [(0o700, false), (0o755, true)] {
+            let scratch = test_scratch_dir("wo348-run-taken");
+            let (run, stage) = (scratch.join("run"), scratch.join("stage"));
+            // WO-348@v1: set each mode explicitly, so the umask of the test run cannot decide.
+            for (dir, mode) in [(&scratch, 0o755), (&run, 0o700), (&stage, stage_mode)] {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let program = stage.join("bulwark");
+            std::fs::write(&program, "").unwrap();
+            // WO-348@v1: without sudo a failing guard could only run the empty program.
+            let plan = deploy::path_remote(
+                deploy::DeploySource::Scp,
+                program.display().to_string(),
+                Some(stage.display().to_string()),
+            );
+            let script = build_hardened_gate_script(
+                run.to_str().unwrap(),
+                plan.plain_invocation(),
+                plan.staging(),
+                "--allow '/x'",
+                "'agent'",
+                false,
+            );
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73), "mode {stage_mode:o}:\n{script}");
+            assert!(run.is_dir(), "the taken run directory was removed");
+            assert_eq!(stage.exists(), left, "mode {stage_mode:o}:\n{script}");
+            std::fs::remove_dir_all(scratch).unwrap();
+        }
+    }
+
+    /// Run a remote script on this machine with `input` as its stdin. An entry
+    /// named `X.foreign` makes X a directory of uid 4242 for the script.
+    // WO-348@v1: a unit test has no sudo and cannot give a directory away, so doubles do both.
+    fn run_remote_script(script: &str, input: &str) -> std::process::Output {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+
+        // WO-348@v1: a script that waits on a lane has to fail its test instead of holding it.
+        const SCRIPT_BOUND: Duration = Duration::from_secs(10);
+        // WO-348@v1: like a sudo that logs its input, read it before every command but tee.
+        const DOUBLES: &str = r#"sudo() {
+  [ "$1" != -n ] || shift
+  [ "$1" = tee ] || cat > /dev/null
+  "$@"
+}
+stat() {
+  if [ -e "$3.foreign" ]; then echo "drwx------ uid 4242"; else command stat "$@"; fi
+}"#;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{DOUBLES}\n{script}")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // WO-348@v1: the bound ends the whole group, so no command of the script stays behind.
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // WO-348@v1: a script that refuses may end before it reads, and that is no failure here.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        // WO-348@v1: kill only before the script is reaped, while the group still is its own.
+        let deadline = std::time::Instant::now() + SCRIPT_BOUND;
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    // WO-348@v1: two equal listings prove that a script wrote, changed and removed nothing.
+    fn tree_listing(dir: &Path) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            let content = if meta.is_symlink() {
+                std::fs::read_link(&path).unwrap().display().to_string()
+            } else if meta.is_file() {
+                std::fs::read_to_string(&path).unwrap()
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "{} inode {} mode {:o} uid {} {content:?}",
+                path.display(),
+                meta.ino(),
+                meta.mode(),
+                meta.uid()
+            ));
+            if meta.is_dir() {
+                lines.extend(tree_listing(&path));
+            }
+        }
+        lines.sort();
+        lines
+    }
+
+    // WO-348@v1: each script that uses the run directory goes on only with an unchanged one.
+    #[test]
+    fn remote_scripts_refuse_a_run_directory_that_changed() {
+        // WO-348@v1: the only uid that a test without root can hand a directory to is its own.
+        let uid = unsafe { libc::geteuid() };
+        let scratch = test_scratch_dir("wo348-run-dir");
+        let root = scratch.display().to_string();
+        let run = format!("{root}/run");
+        let hivebus = format!("{run}/hivebus");
+
+        // WO-348@v1: what happens to a directory, and how the refusal names it.
+        let changed = |name: &str, dir: &str, owner: &str| {
+            [
+                (
+                    format!("mv {dir} {dir}.moved; ln -s {dir}.moved {dir}"),
+                    "l",
+                ),
+                (format!("chmod 755 {dir}"), "drwxr-xr-x uid "),
+                (format!("touch {dir}.foreign"), "drwx------ uid 4242)"),
+                (format!("mv {dir} {dir}.moved"), "missing)"),
+            ]
+            .map(|(change, found)| {
+                let refusal = format!(
+                    "[bulwark] {name} refused: {dir} is not a directory of {owner} with mode 0700 (found: {found}"
+                );
+                (change, refusal)
+            })
+            .to_vec()
+        };
+        // WO-348@v1: a file, a link to a file and a link to nothing all count as a taken name.
+        let taken = |path: &str, refusal: String| {
+            [
+                format!("echo old > {path}"),
+                format!("echo old > {root}/other; ln -s {root}/other {path}"),
+                format!("ln -s {root}/other {path}"),
+            ]
+            .map(|change| (change, refusal.clone()))
+            .to_vec()
+        };
+
+        let run_changed = changed("run directory", &run, "the login user");
+        let hivebus_changed = changed("hivebus directory", &hivebus, &format!("uid {uid}"));
+        let key_file = |name: &str, mode: &str, owner: Option<u32>| {
+            let path = format!("{hivebus}/{name}");
+            let refusal = format!("[bulwark] hivebus file refused: {path} already exists");
+            let mut cases = run_changed.clone();
+            cases.extend(hivebus_changed.clone());
+            cases.extend(taken(&path, refusal));
+            (
+                build_hivebus_file_command(&run, Some(uid), name, mode, owner),
+                format!("mkdir -m 700 {hivebus}"),
+                cases,
+            )
+        };
+        let mut directory_cases = run_changed.clone();
+        directory_cases.extend(taken(
+            &hivebus,
+            format!("[bulwark] could not exclusively create remote dir {hivebus}"),
+        ));
+        // WO-348@v1: each script, what an earlier connection added for it, and its cases.
+        let scripts = [
+            (
+                build_hivebus_dir_command(&run, Some(uid)),
+                ":".to_string(),
+                directory_cases,
+            ),
+            key_file("architect.pub", "0644", None),
+            key_file("worker.seed", "0600", Some(uid)),
+            (
+                build_gate_script(
+                    &run,
+                    &format!("{run}/prompts"),
+                    &format!("{run}/verdicts"),
+                    &format!("touch {root}/ran; :"),
+                    None,
+                    None,
+                    "fixture.invalid",
+                    "--protect '/x'",
+                    None,
+                    None,
+                    "'agent'",
+                    false,
+                    None,
+                ),
+                ":".to_string(),
+                // WO-348@v1: a taken lane is a test of its own, since that refusal cleans up.
+                run_changed.clone(),
+            ),
+        ];
+        for (script, earlier, cases) in &scripts {
+            // WO-348@v1: the same script passes without a change, so its case causes a refusal.
+            let unchanged = (":".to_string(), String::new());
+            for (change, refusal) in cases.iter().chain([&unchanged]) {
+                let setup = run_remote_script(
+                    &format!(
+                        "set -e\nrm -rf {run} {run}.moved {run}.foreign {root}/other {root}/ran\n\
+                         mkdir -m 700 {run}\n{earlier}\n{change}"
+                    ),
+                    "",
+                );
+                assert!(setup.status.success(), "{setup:?}");
+                let before = tree_listing(&scratch);
+                let output = run_remote_script(script, "key\n");
+
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("after `{change}`: {stderr}\n{script}");
+                if refusal.is_empty() {
+                    assert_eq!(output.status.code(), Some(0), "{case}");
+                    assert_ne!(tree_listing(&scratch), before, "{case}");
+                } else {
+                    assert_eq!(output.status.code(), Some(73), "{case}");
+                    assert!(stderr.contains(refusal), "{refusal} {case}");
+                    assert_eq!(tree_listing(&scratch), before, "{case}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: the checks change neither the files nor their modes, owners and contents.
+    #[test]
+    fn hivebus_scripts_place_both_keys_in_an_unchanged_run_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let uid = unsafe { libc::geteuid() };
+        for setgid in [false, true] {
+            let scratch = test_scratch_dir("wo348-hivebus-keys");
+            let run = scratch.join("run");
+            let run_dir = run.to_str().unwrap();
+            let created = run_remote_script(&build_remote_run_dir_command(run_dir), "");
+            assert!(created.status.success(), "{created:?}");
+            if setgid {
+                // WO-348@v1: a parent hands this bit down; not every system lets a user set it.
+                let _ = std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o2700));
+            }
+            let key_file = |name: &str, mode: &str, owner: Option<u32>| {
+                build_hivebus_file_command(run_dir, Some(uid), name, mode, owner)
+            };
+            for (script, input) in [
+                (build_hivebus_dir_command(run_dir, Some(uid)), ""),
+                (key_file("architect.pub", "0644", None), "architect\n"),
+                (key_file("worker.seed", "0600", Some(uid)), "worker\n"),
+            ] {
+                let output = run_remote_script(&script, input);
+                assert!(output.status.success(), "{output:?}\n{script}");
+            }
+            let hivebus = run.join("hivebus");
+            let hivebus_mode = hivebus.symlink_metadata().unwrap().mode() & 0o777;
+            assert_eq!(hivebus_mode, 0o700, "setgid {setgid}");
+            for (name, mode, content) in [
+                ("architect.pub", 0o644, "architect\n"),
+                ("worker.seed", 0o600, "worker\n"),
+            ] {
+                let path = hivebus.join(name);
+                let meta = path.symlink_metadata().unwrap();
+                assert_eq!(meta.mode() & 0o777, mode, "{name}");
+                assert_eq!(meta.uid(), uid, "{name}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), content, "{name}");
+            }
+            std::fs::remove_dir_all(scratch).unwrap();
+        }
+        // WO-348@v1: without a worker uid root keeps the directory, and only root's is accepted.
+        let script = build_hivebus_file_command("/tmp/d", None, "worker.seed", "0600", None);
+        assert!(
+            script.contains("\nif ! private_dir /tmp/d/hivebus 0; then\n"),
+            "{script}"
+        );
+        assert!(!script.contains("chown"), "{script}");
+    }
+
+    // WO-348@v1: a directory that changed while the gate ran stays, and the other one still goes.
+    #[test]
+    fn remote_cleanup_removes_only_directories_that_still_pass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = test_scratch_dir("wo348-cleanup");
+        // WO-348@v1: the run directory's parent has to pass its check under any umask.
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = scratch.display();
+        let run = format!("{root}/run");
+        let stage = format!("{root}/stage");
+        let program = format!("{stage}/bulwark");
+        let plan = deploy::path_remote(
+            deploy::DeploySource::Scp,
+            program.clone(),
+            Some(stage.clone()),
+        );
+        let consent = build_gate_script(
+            &run,
+            &format!("{run}/prompts"),
+            &format!("{run}/verdicts"),
+            plan.gate_invocation(),
+            plan.prelude(),
+            plan.cleanup_dir(),
+            "fixture.invalid",
+            "--protect '/x'",
+            None,
+            None,
+            "'agent'",
+            false,
+            None,
+        );
+        let hardened = build_hardened_gate_script(
+            &run,
+            plan.gate_invocation(),
+            plan.staging(),
+            "--allow '/x'",
+            "'agent'",
+            false,
+        );
+        // WO-348@v1: the hardened launch makes its run directory itself.
+        for (script, create) in [
+            (consent, format!("mkdir -m 700 {run}")),
+            (hardened, ":".to_string()),
+        ] {
+            for (dir, other) in [(&run, &stage), (&stage, &run)] {
+                for change in [
+                    format!("mv {dir} {dir}.moved; ln -s {dir}.moved {dir}"),
+                    format!("chmod 755 {dir}"),
+                    format!("touch {dir}.foreign"),
+                ] {
+                    // WO-348@v1: the staged program makes the change, after every check before it.
+                    let setup = run_remote_script(
+                        &format!(
+                            "set -e\n\
+                             rm -rf {run} {run}.moved {run}.foreign {stage} {stage}.moved {stage}.foreign\n\
+                             {create}\nmkdir -m 700 {stage}\n\
+                             printf '#!/bin/sh\\n%s\\n' '{change}' > {program}\n\
+                             chmod 755 {program}"
+                        ),
+                        "",
+                    );
+                    assert!(setup.status.success(), "{setup:?}");
+                    let output = run_remote_script(&script, "");
+                    let case = format!("after `{change}`: {output:?}\n{script}");
+                    assert_eq!(output.status.code(), Some(0), "{case}");
+                    assert!(Path::new(dir).symlink_metadata().is_ok(), "{case}");
+                    assert!(!Path::new(other).exists(), "{case}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// Open a FIFO for reading without waiting for a writer. `was_opened` then tells
+    /// whether a writer has come, even one that wrote nothing and has left again.
+    // WO-348@v1: a script that only holds a lane open leaves no other trace.
+    #[cfg(target_os = "linux")]
+    fn watch_fifo(path: &str) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .unwrap()
+    }
+
+    // WO-348@v1: the kernel reports a hang-up only once a writer has opened the FIFO.
+    #[cfg(target_os = "linux")]
+    fn was_opened(fifo: &std::fs::File) -> bool {
+        use std::os::unix::io::AsRawFd;
+
+        let mut poll = libc::pollfd {
+            fd: fifo.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut poll, 1, 0) != 0 }
+    }
+
+    // WO-348@v1: neither lane is opened, made or changed in a directory that does not pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_lanes_open_nothing_in_a_run_directory_that_changed() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // WO-348@v1: more than one, so that the test sees whether and how often a lane waits.
+        const ATTEMPTS: u16 = 3;
+
+        let scratch = test_scratch_dir("wo348-lanes");
+        let run = scratch.join("run").display().to_string();
+        let prompts = format!("{run}/prompts");
+        let verdicts = format!("{run}/verdicts");
+        let refused = |found: &str| {
+            format!(
+                "[bulwark] run directory refused: {run} is not a directory of the login user with mode 0700 (found: {found}"
+            )
+        };
+        // WO-348@v1: what happens to the directory, the exit code, the message and the waits.
+        let cases = [
+            (
+                format!("mv {run} {run}.moved; ln -s {run}.moved {run}"),
+                73,
+                refused("l"),
+                0,
+            ),
+            (format!("chmod 755 {run}"), 73, refused("drwxr-xr-x"), 0),
+            (
+                format!("touch {run}.foreign"),
+                73,
+                refused("drwx------ uid 4242)"),
+                0,
+            ),
+            (format!("rm -r {run}"), 73, refused("missing)"), ATTEMPTS),
+            // WO-348@v1: here the directory passes, so a missing lane keeps its own exit code.
+            (
+                format!("rm {prompts} {verdicts}"),
+                74,
+                "[bulwark] remote FIFO did not appear: ".to_string(),
+                ATTEMPTS,
+            ),
+        ];
+        for script in [
+            build_remote_prompt_reader(&prompts, ATTEMPTS, "0"),
+            build_remote_verdict_writer(&verdicts, ATTEMPTS, "0"),
+        ] {
+            for (change, code, message, waits) in &cases {
+                let setup = run_remote_script(
+                    &format!(
+                        "set -e\nrm -rf {run} {run}.moved {run}.foreign\nmkdir -m 700 {run}\n\
+                         mkfifo -m 600 {prompts} {verdicts}"
+                    ),
+                    "",
+                );
+                assert!(setup.status.success(), "{setup:?}");
+                // WO-348@v1: a reader of this lane would take the line, a writer leaves a hang-up.
+                let mut prompt_lane = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&prompts)
+                    .unwrap();
+                prompt_lane.write_all(b"waiting\n").unwrap();
+                let verdict_lane = watch_fifo(&verdicts);
+                let changed = run_remote_script(change, "");
+                assert!(changed.status.success(), "{changed:?}");
+                let before = tree_listing(&scratch);
+                // WO-348@v1: count the waits on stderr, where they add no file.
+                let output = run_remote_script(
+                    &format!("sleep() {{ echo waited >&2; }}\n{script}"),
+                    "verdict\n",
+                );
+
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("after `{change}`: {stderr}\n{script}");
+                assert_eq!(output.status.code(), Some(*code), "{case}");
+                assert!(stderr.contains(message.as_str()), "{case}");
+                let waited = stderr.matches("waited").count();
+                assert_eq!(waited, usize::from(*waits), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                assert_eq!(tree_listing(&scratch), before, "{case}");
+                let mut line = [0; 16];
+                let length = prompt_lane.read(&mut line).unwrap();
+                assert_eq!(&line[..length], b"waiting\n", "{case}");
+                assert!(!was_opened(&verdict_lane), "{case}");
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: a cleanup opens and removes nothing in a directory that took the place of ours.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_cleanup_leaves_a_replaced_directory_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = test_scratch_dir("wo348-replaced");
+        // WO-348@v1: the hardened launch checks the parent, which has to pass under any umask.
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = scratch.display();
+        let dir = format!("{root}/dir");
+        let other = format!("{root}/other");
+        let consent = build_gate_script(
+            &dir,
+            &format!("{dir}/prompts"),
+            &format!("{dir}/verdicts"),
+            "gate",
+            None,
+            None,
+            "fixture.invalid",
+            "--protect '/x'",
+            None,
+            None,
+            "'agent'",
+            false,
+            None,
+        );
+        let hardened =
+            build_hardened_gate_script(&dir, "gate", None, "--allow '/x'", "'agent'", false);
+        let preflight = |prelude: &str, earlier: bool| {
+            build_hardened_preflight_script(
+                "gate",
+                Some(deploy::Staging {
+                    dir: &dir,
+                    prelude,
+                    earlier,
+                }),
+            )
+        };
+        let create = format!("mkdir -m 700 {dir}");
+        let staged = preflight("deploy_owned=1", true);
+        let streamed = preflight(&format!("{create}\ndeploy_owned=1"), false);
+        // WO-348@v1: each script, what an earlier connection did for it, and its gate's exit code.
+        let scripts = [
+            (&consent, create.as_str(), 7),
+            (&hardened, ":", 7),
+            (&staged, create.as_str(), 7),
+            (&streamed, ":", 7),
+            (&streamed, ":", 0),
+        ];
+        // WO-348@v1: what comes in place of the directory, where that is then, and its description.
+        let cases = [
+            (format!("mv {other} {dir}"), &dir, Some("drwxr-xr-x uid ")),
+            (format!("ln -s {other} {dir}"), &other, Some("l")),
+            // WO-348@v1: a directory that is gone needs no word, and nothing else is looked at.
+            (":".to_string(), &other, None),
+        ];
+        for (script, earlier, code) in scripts {
+            for (replace, place, found) in &cases {
+                let setup = run_remote_script(
+                    &format!(
+                        "set -e\nrm -rf {dir} {dir}.ours {other}\n{earlier}\n\
+                         mkdir {other}\nchmod 755 {other}\necho kept > {other}/file\n\
+                         mkfifo -m 600 {other}/prompts {other}/verdicts"
+                    ),
+                    "",
+                );
+                assert!(setup.status.success(), "{setup:?}");
+                let prompt_lane = watch_fifo(&format!("{other}/prompts"));
+                let verdict_lane = watch_fifo(&format!("{other}/verdicts"));
+                let before = tree_listing(Path::new(&other))
+                    .join("\n")
+                    .replace(&other, place);
+                // WO-348@v1: the gate makes the change, after every check that comes before it.
+                let output = run_remote_script(
+                    &format!(
+                        "gate() {{ mv {dir} {dir}.ours; {replace}; return {code}; }}\n{script}"
+                    ),
+                    "",
+                );
+
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{code} after `{replace}`: {stderr}\n{script}");
+                assert_eq!(output.status.code(), Some(code), "{case}");
+                assert!(!was_opened(&prompt_lane), "{case}");
+                assert!(!was_opened(&verdict_lane), "{case}");
+                let after = tree_listing(Path::new(place)).join("\n");
+                assert_eq!(after, before, "{case}");
+                // WO-348@v1: what stays has one line on stderr, which names it and what was found.
+                let stays = Path::new(&dir).symlink_metadata().is_ok();
+                assert_eq!(stays, found.is_some(), "{case}");
+                assert_eq!(stderr.lines().count(), usize::from(stays), "{case}");
+                let named = format!(
+                    "[bulwark] cleanup skipped: {dir} is not a directory of the login user with mode 0700 (found: {}",
+                    found.unwrap_or_default()
+                );
+                assert_eq!(stderr.starts_with(&named), stays, "{case}");
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: a taken lane is refused inside directories that are our own, so both go.
+    #[test]
+    fn remote_refusal_of_a_taken_lane_removes_our_directories() {
+        let scratch = test_scratch_dir("wo348-lane-taken");
+        let root = scratch.display();
+        let run = format!("{root}/run");
+        let stage = format!("{root}/stage");
+        let program = format!("{stage}/bulwark");
+        let plan = deploy::path_remote(
+            deploy::DeploySource::Scp,
+            program.clone(),
+            Some(stage.clone()),
+        );
+        let script = build_gate_script(
+            &run,
+            &format!("{run}/prompts"),
+            &format!("{run}/verdicts"),
+            plan.gate_invocation(),
+            plan.prelude(),
+            plan.cleanup_dir(),
+            "fixture.invalid",
+            "--protect '/x'",
+            None,
+            None,
+            "'agent'",
+            false,
+            None,
+        );
+        for lane in ["prompts", "verdicts"] {
+            let lane = format!("{run}/{lane}");
+            for take in [
+                format!("echo old > {lane}"),
+                format!("mkfifo {lane}"),
+                format!("ln -s {root}/other {lane}"),
+                format!("rm {root}/other; ln -s {root}/other {lane}"),
+            ] {
+                let setup = run_remote_script(
+                    &format!(
+                        "set -e\nmkdir -m 700 {run} {stage}\necho old > {root}/other\n\
+                         printf '#!/bin/sh\\ntouch {root}/ran\\n' > {program}\n\
+                         chmod 755 {program}\n{take}"
+                    ),
+                    "",
+                );
+                assert!(setup.status.success(), "{setup:?}");
+                // WO-348@v1: only our directories go, neither the target of a link nor its content.
+                let mut left = tree_listing(&scratch);
+                left.retain(|line| !line.starts_with(&run) && !line.starts_with(&stage));
+                let output = run_remote_script(&script, "");
+
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("after `{take}`: {stderr}\n{script}");
+                assert_eq!(output.status.code(), Some(73), "{case}");
+                let refusal = format!("[bulwark] run directory refused: {lane} already exists\n");
+                assert_eq!(stderr, refusal, "{case}");
+                assert_eq!(tree_listing(&scratch), left, "{case}");
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    // WO-348@v1: a wrong program is refused inside our own directories, so what is ours goes.
+    #[test]
+    fn remote_refusal_of_a_staged_program_removes_our_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = test_scratch_dir("wo348-wrong-program");
+        // WO-348@v1: the hardened launch checks the parent, which has to pass under any umask.
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = scratch.display();
+        let run = format!("{root}/run");
+        let stage = format!("{root}/stage");
+        let program = format!("{stage}/bulwark");
+        let plan = deploy::path_remote(
+            deploy::DeploySource::Scp,
+            program.clone(),
+            Some(stage.clone()),
+        );
+        let consent = build_gate_script(
+            &run,
+            &format!("{run}/prompts"),
+            &format!("{run}/verdicts"),
+            plan.gate_invocation(),
+            plan.prelude(),
+            plan.cleanup_dir(),
+            "fixture.invalid",
+            "--protect '/x'",
+            None,
+            None,
+            "'agent'",
+            false,
+            None,
+        );
+        let hardened = build_hardened_gate_script(
+            &run,
+            plan.gate_invocation(),
+            plan.staging(),
+            "--allow '/x'",
+            "'agent'",
+            false,
+        );
+        let preflight = build_hardened_preflight_script(plan.plain_invocation(), plan.staging());
+        // WO-348@v1: each script, whether the run directory is there before, and whether it stays.
+        for (script, exists, stays) in [
+            (&consent, true, false),
+            (&hardened, false, false),
+            // WO-348@v1: a taken name is not our run directory, and the staged gate still goes.
+            (&hardened, true, true),
+            (&preflight, false, false),
+        ] {
+            for wrong in [
+                format!("rm {program}"),
+                format!("mv {program} {stage}/moved; ln -s {stage}/moved {program}"),
+            ] {
+                let create = if exists { run.as_str() } else { "" };
+                let setup = run_remote_script(
+                    &format!(
+                        "set -e\nrm -rf {run} {stage}\nmkdir -m 700 {stage} {create}\n\
+                         printf '#!/bin/sh\\ntouch {root}/ran\\n' > {program}\n\
+                         chmod 755 {program}\n{wrong}"
+                    ),
+                    "",
+                );
+                assert!(setup.status.success(), "{setup:?}");
+                let output = run_remote_script(script, "");
+
+                let case = format!("after `{wrong}`: {output:?}\n{script}");
+                assert_eq!(output.status.code(), Some(73), "{case}");
+                assert!(!Path::new(&stage).exists(), "{case}");
+                assert_eq!(Path::new(&run).exists(), stays, "{case}");
+                assert!(!scratch.join("ran").exists(), "{case}");
+            }
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     // WO-25@v1: prove hardened remote bootstrap preserves the base-set toggle.
@@ -8212,6 +9302,9 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
     #[test]
     fn remote_lane_verdict_writer_refuses_a_missing_lane_without_creating_it() {
         let dir = test_scratch_dir("remote-missing-lane");
+        // WO-348@v1: only a private directory passes the check, so set the mode under any umask.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&dir, private).unwrap();
         let lane = dir.join("verdicts");
         let command = build_remote_verdict_writer(lane.to_str().unwrap(), 1, "0");
         let output = std::process::Command::new("/bin/sh")
@@ -8243,6 +9336,9 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
         const REMOTE_VERDICT_DELIVERY_BOUND: Duration = Duration::from_secs(2);
 
         let dir = test_scratch_dir("remote-existing-lane");
+        // WO-348@v1: only a private directory passes the check, so set the mode under any umask.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&dir, private).unwrap();
         let lane = dir.join("verdicts");
         let lane_c = std::ffi::CString::new(lane.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(lane_c.as_ptr(), 0o600) }, 0);
@@ -8334,6 +9430,9 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
         }
 
         let run_dir = test_scratch_dir("remote-cleanup-unopenable-lane");
+        // WO-348@v1: cleanup removes only a private directory, so set the mode under any umask.
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&run_dir, private).unwrap();
         let prompt_lane = run_dir.join("prompts");
         let verdict_lane = run_dir.join("verdicts");
         for lane in [&prompt_lane, &verdict_lane] {
@@ -8357,13 +9456,21 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             // WO-317: keep this fixture focused on the existing script behavior.
             None,
         );
-        let cleanup_start = script.find("cleanup() {").expect("cleanup definition");
+        // WO-348@v1: start at the removal, which stands before the cleanup that calls it.
+        let cleanup_start = script
+            .find("remove_private_dirs() {")
+            .expect("cleanup definition");
         let trap_line = "trap cleanup EXIT INT TERM HUP";
         let trap_end = script[cleanup_start..]
             .find(trap_line)
             .map(|offset| cleanup_start + offset + trap_line.len())
             .expect("cleanup trap");
-        let cleanup_probe = format!("set -e\n{}\nexit 7\n", &script[cleanup_start..trap_end]);
+        // WO-348@v1: the removal needs this test, which the script defines before everything else.
+        let cleanup_probe = format!(
+            "set -e\n{}\n{}\nexit 7\n",
+            deploy::PRIVATE_DIR,
+            &script[cleanup_start..trap_end]
+        );
 
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", &cleanup_probe])
@@ -8439,6 +9546,42 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // WO-348@v1: a refused lane never ends in success, and a gate that failed too keeps its code.
+    #[test]
+    fn remote_lane_refusal_is_a_lane_failure() {
+        // WO-348@v1: each session has ended before the launcher polls, so every run sees the same.
+        let exited = |code: i32| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            child
+        };
+        for (gate, prompt, verdict, expected) in [
+            (0, 73, 0, None),
+            (0, 0, 73, None),
+            (0, 73, 73, None),
+            (23, 73, 73, Some(23)),
+            (73, 73, 73, Some(73)),
+        ] {
+            let result = wait_remote_gate_and_controls(
+                &mut exited(gate),
+                &mut exited(prompt),
+                &mut exited(verdict),
+            );
+            let case = format!("gate {gate}, prompt {prompt}, verdict {verdict}: {result:?}");
+            match expected {
+                Some(code) => assert_eq!(result.unwrap().unwrap().code(), Some(code), "{case}"),
+                None => {
+                    let error = result.expect_err(&case).to_string();
+                    assert!(error.contains("lane closed before the gate"), "{case}");
+                    assert!(error.contains("exit status: 73"), "{case}");
+                }
+            }
+        }
     }
 
     // WO-209@v1: the keepalive line must stay opaque to the existing verdict

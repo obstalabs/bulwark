@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- <!-- WO-348@v1: start only a gate that this connection has staged or checked. --> `bulwark ssh --hardened` on the memfd and shm rungs now places the gate in a new private directory in the same connection that starts it, and the preflight uses and removes a directory of its own. On the scp and dist rungs, with and without `--hardened`, the gate starts only if it is still a regular file of the login user in a private directory of that user; otherwise the launch says what it found, starts nothing and leaves a directory that is not its own in place. On the dist rung the unpacked files belong to the login user, also when that is root.
+
 ### Fixed
 
 - <!-- WO-341@v1: keep object baselines across runs on other paths. --> Running Bulwark on other protected files no longer makes it forget an earlier one, so a replaced file is still reported the next time you protect it. Up to 65536 paths are remembered; new paths beyond that are left out, and each start says how many. `bulwark reset` now clears the list, even when no taint is set.

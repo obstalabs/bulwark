@@ -99,6 +99,41 @@ pub struct RemoteBulwark {
     run_dir_base: &'static str,
 }
 
+// WO-348@v1: tell a gate this script stages from one that an earlier connection staged.
+#[derive(Debug, Clone, Copy)]
+pub struct Staging<'a> {
+    // WO-348@v1: a script may remove this directory only after creating or checking it.
+    pub dir: &'a str,
+    // WO-348@v1: runs directly before the gate, to stage it or to check the staged one.
+    pub prelude: &'a str,
+    // WO-348@v1: an earlier connection's gate must outlive a passed preflight.
+    pub earlier: bool,
+}
+
+// WO-348@v1: the prelude shows which connection makes the directory, so no caller says it.
+impl<'a> Staging<'a> {
+    /// Pair a deploy directory with the text that runs directly before the gate. It
+    /// counts as made by an earlier connection unless that text starts by creating it.
+    // WO-348@v1: only a script that makes the directory itself, exclusively, needs no check.
+    pub(crate) fn new(dir: &'a str, prelude: &'a str) -> Self {
+        Staging {
+            dir,
+            prelude,
+            earlier: !prelude.starts_with(&remote_dir_create(dir)),
+        }
+    }
+
+    /// Shell line that says whether cleanup may already remove the directory.
+    // WO-348@v1: a directory that has passed its check may go at once, a new one after its mkdir.
+    pub(crate) fn owned_init(&self) -> &'static str {
+        if self.earlier {
+            "deploy_owned=1\n"
+        } else {
+            "deploy_owned=\n"
+        }
+    }
+}
+
 // WO-332@v1: distinguish caller-provided paths from a verified, unlinked download.
 #[derive(Debug)]
 enum GatePayload {
@@ -159,8 +194,10 @@ impl RemoteBulwark {
         self.payload.as_ref().map(GatePayload::open).transpose()
     }
 
-    /// Shell prelude that consumes the streamed payload before invoking the gate.
+    /// Shell prelude to run directly before the gate. It consumes the streamed
+    /// payload, or checks the program that an earlier connection staged.
     // WO-85@v1: stage the streamed payload for transient remote execution.
+    // WO-348@v1: an scp or dist gate has a prelude too, which only checks it.
     pub fn prelude(&self) -> Option<&str> {
         self.prelude.as_deref()
     }
@@ -169,6 +206,22 @@ impl RemoteBulwark {
     // WO-87@v1: expose the deploy directory that teardown must remove.
     pub fn cleanup_dir(&self) -> Option<&str> {
         self.cleanup_dir.as_deref()
+    }
+
+    // WO-348@v1: give both hardened scripts the directory together with its prelude.
+    pub fn staging(&self) -> Option<Staging<'_>> {
+        Some(Staging::new(self.cleanup_dir()?, self.prelude()?))
+    }
+
+    /// The same streamed rung staged under `preflight_id`, or `None` when the gate
+    /// is installed or was staged by an earlier connection.
+    // WO-348@v1: the launch must not start a gate that the preflight left behind.
+    pub fn preflight_copy(&self, preflight_id: &str) -> Option<RemoteBulwark> {
+        match self.source {
+            DeploySource::Memfd => Some(memfd_remote(None, preflight_id)),
+            DeploySource::Shm => Some(shm_remote(None, preflight_id)),
+            DeploySource::Existing | DeploySource::Scp | DeploySource::Dist => None,
+        }
     }
 
     /// Base directory for consent lanes. Memfd/shm avoid `/tmp`.
@@ -401,6 +454,154 @@ fn streamed_prelude(dir: &str, executable: &str) -> String {
     )
 }
 
+/// Exit code of a remote script that refuses a directory or what it finds in it.
+// WO-348@v1: the launcher tells a refused lane from one that has ended by this code.
+pub(crate) const DIR_REFUSED_EXIT_CODE: i32 = 73;
+
+/// Shell text that defines `private_dir DIR UID`: true only while DIR is a real
+/// directory of that user with mode 0700. It leaves what it found in `dir_entry`.
+/// The builders below put it in front of the check and the cleanup that use it.
+// WO-348@v1: one lookup reads type, mode and owner together; a setgid parent only adds the S.
+pub(crate) const PRIVATE_DIR: &str = r#"login_uid=$(id -u)
+private_dir() {
+  dir_entry=$(stat -c '%A uid %u' "$1" 2>/dev/null || stat -f '%Sp uid %u' "$1" 2>/dev/null) || dir_entry=missing
+  case "$dir_entry" in
+    "drwx------ uid $2"|"drwx--S--- uid $2") return 0 ;;
+  esac
+  return 1
+}"#;
+
+/// A directory that an earlier connection made, for a command of a later one.
+// WO-348@v1: a command names such a directory here, and so it always comes with its check.
+pub(crate) struct EarlierDir<'a> {
+    // WO-348@v1: what the refusal calls the directory.
+    pub(crate) name: &'a str,
+    // WO-348@v1: the path to check, spelled as in the script that uses it.
+    pub(crate) path: &'a str,
+    // WO-348@v1: absent for a directory of the login user.
+    pub(crate) owner: Option<u32>,
+    // WO-348@v1: whole shell lines to run before the refusal; they leave this directory alone.
+    pub(crate) on_refusal: &'a str,
+}
+
+/// Build a remote command that uses a directory made in an EARLIER connection, or two
+/// of them. `body` runs only after every one has passed its check; otherwise the
+/// command names the directory that did not pass and exits 73.
+///
+/// The invariant: a directory with our random name, in a sticky parent, that is a real
+/// directory of the login user with mode 0700, cannot be replaced by another user while
+/// this connection is open, because the session keeps the host from removing it. So one
+/// check at the start of each connection is enough, and no connection touches the
+/// directory before it.
+// WO-348@v1: every such command is built here, so no caller can leave the check out.
+pub(crate) fn earlier_dir_command(
+    dir: &EarlierDir,
+    second: Option<&EarlierDir>,
+    body: &str,
+) -> String {
+    let mut command = PRIVATE_DIR.to_string();
+    for dir in std::iter::once(dir).chain(second) {
+        command.push('\n');
+        command.push_str(&private_dir_check(dir));
+    }
+    command.push('\n');
+    command.push_str(body);
+    command
+}
+
+/// Shell text that refuses, by name and with exit 73, to go on unless `dir` is a
+/// private directory of the login user, or of its `owner` when it names one.
+// WO-348@v1: a script goes on only with the directory that an earlier connection made.
+fn private_dir_check(dir: &EarlierDir) -> String {
+    let EarlierDir {
+        name,
+        path,
+        owner,
+        on_refusal,
+    } = dir;
+    // WO-348@v1: the script itself asks who logged in, only another owner is written into it.
+    let (uid, owner) = match owner {
+        Some(uid) => (uid.to_string(), format!("uid {uid}")),
+        None => (r#""$login_uid""#.to_string(), "the login user".to_string()),
+    };
+    // WO-348@v1: the caller's lines come first, and the refusal always ends the command.
+    format!(
+        r#"if ! private_dir {path} {uid}; then
+{on_refusal}  echo "[bulwark] {name} refused: {path} is not a directory of {owner} with mode 0700 (found: $dir_entry)" >&2
+  exit {DIR_REFUSED_EXIT_CODE}
+fi"#
+    )
+}
+
+/// The directory that an earlier connection staged the gate in.
+// WO-348@v1: the chmod, the consent gate and both hardened scripts refuse it in the same words.
+pub(crate) fn staged_dir<'a>(path: &'a str, on_refusal: &'a str) -> EarlierDir<'a> {
+    EarlierDir {
+        name: "staged gate",
+        path,
+        owner: None,
+        on_refusal,
+    }
+}
+
+/// Build a remote command around a gate that is installed, that `body` stages itself,
+/// or that an earlier connection staged.
+// WO-348@v1: the staging says which one it is, so the check cannot be missing for the last.
+pub(crate) fn staged_command(staging: Option<Staging>, body: &str) -> String {
+    match staging {
+        Some(stage) if stage.earlier => {
+            let body = format!("set -e\n{body}");
+            earlier_dir_command(&staged_dir(stage.dir, ""), None, &body)
+        }
+        // WO-348@v1: a script that makes its directories itself needs the test for its cleanup.
+        _ => format!("set -e\n{PRIVATE_DIR}\n{body}"),
+    }
+}
+
+/// Shell text that defines `remove_private_dirs` for a cleanup trap. `dirs` is a
+/// list of shell words. A directory that no longer passes stays where it is and is
+/// named on stderr; one that is already gone is passed over without a word.
+// WO-348@v1: cleanup removes only what is a private directory of the login user at that moment.
+pub(crate) fn private_dir_removal(dirs: &str) -> String {
+    // WO-348@v1: what a gate wrote with sudo can need sudo to remove.
+    let remove = r#"sudo -n rm -rf "$dir" 2>/dev/null || rm -rf "$dir" 2>/dev/null || true"#;
+    dir_removal(dirs, remove)
+}
+
+/// The same text for a script that runs nothing with sudo.
+// WO-348@v1: the login user owns all that the preflight may remove.
+pub(crate) fn plain_dir_removal(dirs: &str) -> String {
+    dir_removal(dirs, r#"rm -rf "$dir" 2>/dev/null || true"#)
+}
+
+// WO-348@v1: both removals ask first, and a message that cannot be written changes no exit code.
+fn dir_removal(dirs: &str, remove: &str) -> String {
+    format!(
+        r#"remove_private_dirs() {{
+  for dir in {dirs}; do
+    if private_dir "$dir" "$login_uid"; then
+      {remove}
+    elif [ "$dir_entry" != missing ]; then
+      echo "[bulwark] cleanup skipped: $dir is not a directory of the login user with mode 0700 (found: $dir_entry)" >&2 || true
+    fi
+  done
+}}"#
+    )
+}
+
+/// Shell text that refuses, by name and with exit 73, to go on unless `program` is a
+/// file of the login user.
+// WO-348@v1: the gate starts only from the directory and the file that an earlier connection made.
+// WO-348@v1: superseded: this text asks only for the file, the command around it for the directory.
+fn staged_gate_check(program: &str) -> String {
+    format!(
+        r#"if [ -h {program} ] || [ ! -f {program} ] || [ ! -O {program} ]; then
+  echo "[bulwark] staged gate refused: {program} is not a regular file of the login user" >&2
+  exit 73
+fi"#
+    )
+}
+
 // WO-87@v1: remove transient deploy artifacts on every shell exit path.
 // WO-222@v2: a probe can remove only a directory created by this script.
 fn cleanup_trap(cleanup_dir: &str) -> String {
@@ -519,9 +720,19 @@ fn deploy_via_scp(target: &str, deploy_id: &str) -> Result<(String, String)> {
     if !status.success() {
         return Err(anyhow!("scp of bulwark to {target} failed"));
     }
-    let chmod = ssh_capture(target, &format!("chmod +x {remote_bin}"))?;
+    // WO-348@v1: the chmod has a connection of its own, so it starts with the check too.
+    let chmod = earlier_dir_command(
+        &staged_dir(&remote_dir, ""),
+        None,
+        &format!("chmod +x {remote_bin}"),
+    );
+    let chmod = ssh_capture(target, &chmod)?;
     if !chmod.status.success() {
-        return Err(anyhow!("could not chmod the deployed bulwark on {target}"));
+        // WO-348@v1: pass on the named refusal, so the user sees what was found.
+        return Err(anyhow!(
+            "could not chmod the deployed bulwark on {target}: {}",
+            output_reason(&chmod)
+        ));
     }
     Ok((remote_bin, remote_dir))
 }
@@ -546,7 +757,8 @@ curl -fsSL {url} -o bulwark.tar.gz
 curl -fsSL {sha_url} -o bulwark.tar.gz.sha256
 # The sha256 file names the asset; verify against our downloaded tarball.
 echo "$(cut -d' ' -f1 bulwark.tar.gz.sha256)  bulwark.tar.gz" | sha256sum -c -
-tar xzf bulwark.tar.gz
+# WO-348@v1: a root login must own what it unpacks instead of restoring the archived owner.
+tar xzof bulwark.tar.gz
 echo {dir}/{unpacked}/bulwark
 "#,
         create = remote_dir_create(&dir)
@@ -905,7 +1117,8 @@ fn memfd_remote(payload: Option<GatePayload>, deploy_id: &str) -> RemoteBulwark 
 
 // WO-86@v1: stage the static gate on the shared-memory fallback rung.
 // WO-332@v1: retain the resolved gate across the shared-memory launch.
-fn shm_remote(payload: GatePayload, deploy_id: &str) -> RemoteBulwark {
+// WO-348@v1: a preflight copy is built without owning the payload.
+fn shm_remote(payload: Option<GatePayload>, deploy_id: &str) -> RemoteBulwark {
     let remote_dir = format!("{REMOTE_SHM}/{DEPLOY_DIR_PREFIX}-{VERSION}-{deploy_id}");
     let remote_bin = format!("{remote_dir}/bulwark");
     // WO-222@v2: reserve the gate directory before accepting the payload.
@@ -915,7 +1128,8 @@ fn shm_remote(payload: GatePayload, deploy_id: &str) -> RemoteBulwark {
         plain_invocation: remote_bin.clone(),
         gate_invocation: format!("sudo -n {remote_bin}"),
         // WO-332@v1: hold the payload until the shared-memory bootstrap reads it.
-        payload: Some(payload),
+        // WO-348@v1: a preflight copy borrows it from the launch plan instead.
+        payload,
         prelude: Some(prelude),
         cleanup_dir: Some(remote_dir),
         run_dir_base: REMOTE_SHM,
@@ -924,14 +1138,22 @@ fn shm_remote(payload: GatePayload, deploy_id: &str) -> RemoteBulwark {
 
 // WO-87@v1: retain legacy deploy paths and their teardown directories.
 // WO-332@v1: keep path-based delivery independent of local download files.
-fn path_remote(source: DeploySource, path: String, cleanup_dir: Option<String>) -> RemoteBulwark {
+// WO-348@v1: every script that uses a staged path first checks its directory.
+pub(crate) fn path_remote(
+    source: DeploySource,
+    path: String,
+    cleanup_dir: Option<String>,
+) -> RemoteBulwark {
+    // WO-348@v1: an installed gate has no deploy directory and so no check.
+    let prelude = cleanup_dir.is_some().then(|| staged_gate_check(&path));
     RemoteBulwark {
         source,
         plain_invocation: path.clone(),
         gate_invocation: format!("sudo {path}"),
         // WO-332@v1: installed or copied gates need no stdin payload.
         payload: None,
-        prelude: None,
+        // WO-348@v1: consent and hardened scripts run it directly before the gate.
+        prelude,
         cleanup_dir,
         run_dir_base: REMOTE_TMP,
     }
@@ -985,7 +1207,8 @@ pub fn resolve_remote_bulwark(
             // WO-332@v1: resolve one payload for this explicit rung.
             let payload = streamable_gate(&platform)?;
             eprintln!("[bulwark] deploy rung: /dev/shm on {target}");
-            Ok(shm_remote(payload, deploy_id))
+            // WO-348@v1: hold the payload for the preflight and for the launch.
+            Ok(shm_remote(Some(payload), deploy_id))
         }
         DeployMode::Scp => {
             if !local_can_scp(&platform) {
@@ -1035,7 +1258,8 @@ pub fn resolve_remote_bulwark(
                 Ok(()) => match payload {
                     Ok(payload) => {
                         eprintln!("[bulwark] deploy rung: /dev/shm on {target}");
-                        return Ok(shm_remote(payload, deploy_id));
+                        // WO-348@v1: hold the payload for the preflight and for the launch.
+                        return Ok(shm_remote(Some(payload), deploy_id));
                     }
                     Err(e) => {
                         // WO-332@v1: retain the underlying download error in the warning.
@@ -1352,6 +1576,8 @@ mod tests {
         assert!(s.contains("set -e")); // any failed step aborts
                                        // Echoes the resolved binary path as the last line for the caller.
         assert!(s.contains("/bulwark"));
+        // WO-348@v1: the unpacked gate belongs to whoever unpacks it, also for a root login.
+        assert!(s.contains("\ntar xzof bulwark.tar.gz\n"));
         assert!(dist_fetch_script("0.5.0", "sparc", "abc123").is_err());
     }
 
@@ -1408,7 +1634,8 @@ mod tests {
     // WO-332@v1: verify shared-memory staging with the resolved payload type.
     fn shm_remote_writes_payload_before_exec() {
         let r = shm_remote(
-            GatePayload::Local(PathBuf::from("/tmp/static-bulwark")),
+            // WO-348@v1: pass the payload the way the launch plan does.
+            Some(GatePayload::Local(PathBuf::from("/tmp/static-bulwark"))),
             "run42",
         );
         assert_eq!(r.source(), DeploySource::Shm);
@@ -1418,6 +1645,33 @@ mod tests {
         assert!(prelude.contains("chmod 700"));
         let expected_cleanup = format!("/dev/shm/bulwark-deploy-{VERSION}-run42");
         assert_eq!(r.cleanup_dir(), Some(expected_cleanup.as_str()));
+    }
+
+    // WO-348@v1: a streamed preflight and its launch never name each other's directory.
+    #[test]
+    fn preflight_copy_is_staged_apart_from_the_launch() {
+        for launch in [memfd_remote(None, "launch"), shm_remote(None, "launch")] {
+            // WO-348@v1: the copy has to check the same rung that the launch will use.
+            let copy = launch.preflight_copy("preflight").unwrap();
+            assert_eq!(copy.source(), launch.source());
+            // WO-348@v1: compare what each of the two scripts is told to stage.
+            let (theirs, ours) = (launch.staging().unwrap(), copy.staging().unwrap());
+            assert!(!theirs.earlier && !ours.earlier);
+            assert!(!ours.prelude.contains(theirs.dir));
+            assert!(!theirs.prelude.contains(ours.dir));
+        }
+        // WO-348@v1: an installed gate is never staged, so there is nothing to copy or check.
+        let installed = path_remote(DeploySource::Existing, "bulwark".into(), None);
+        assert!(installed.staging().is_none());
+        assert!(installed.preflight_copy("preflight").is_none());
+        // WO-348@v1: a copied gate stays where the earlier connection put it.
+        let copied = path_remote(
+            DeploySource::Scp,
+            "/tmp/d/bulwark".into(),
+            Some("/tmp/d".into()),
+        );
+        assert!(copied.staging().unwrap().earlier);
+        assert!(copied.preflight_copy("preflight").is_none());
     }
 
     // WO-18@v1: select and deploy a compatible remote binary before execution.
