@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - <!-- WO-328@v2: anyone who can read these files can lock them. --> An integrity lock file that group or others can access stops the launch, and a run record they can access taints it; remove the file or set mode 0600.
 - <!-- WO-328@v2: track each live run separately. --> Healthy runs sharing an integrity state file no longer trigger false taint warnings.
 - <!-- WO-328@v2: reload shared state at shutdown. --> A run finishing no longer erases a taint recorded by another run.
+- <!-- WO-346@v2: use the matching changelog section when publishing a release. --> GitHub release notes now include the changes listed for that version in the changelog.
 
 ## [0.13.1] - 2026-12-27
 
