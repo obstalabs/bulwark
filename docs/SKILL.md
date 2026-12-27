@@ -43,13 +43,37 @@ For macOS, see [macOS Quickstart](macos.md) for ES setup and preflight.
 
 ### bulwark doctor
 
-Preflight: report whether this host can actually enforce — OS, root/CAP_SYS_ADMIN,
-kernel version, and Landlock on Linux; root privilege, the ES edge executable,
-and its Endpoint Security entitlement on macOS. Run it first.
+<!-- WO-334@v1: explain the live Linux probes and default run's attribution requirement. -->
+Run this preflight before enforcing. On Linux, `root-or-cap` initializes fanotify
+with the gate's flags and adds an open-permission mark to an anonymous temporary
+file. It releases the mark and file immediately. A non-root permission failure
+points to `sudo`. A root permission failure can indicate a container without
+`CAP_SYS_ADMIN` or with fanotify blocked. If the temporary filesystem cannot
+create the probe file, set `TMPDIR` to a writable local filesystem with
+`O_TMPFILE` support.
+
+The required `cgroup-v2` check creates and removes an empty scope and checks for
+`cgroup.kill` or `cgroup.freeze`. Default `run` attributes processes by cgroup
+membership and refuses to start without a reapable scope. On a host with
+Landlock, `run --hardened` uses per-process Landlock enforcement. The kernel
+version and Landlock checks are advisory.
+
+<!-- WO-334@v1: describe the watcher and OOM startup checks. -->
+The scope check also opens `cgroup.procs` and `cgroup.events` for reading because
+the watcher needs both to verify cleanup. The required `oom-protection` check
+writes the gate's value to doctor's own `/proc/self/oom_score_adj` and restores
+the previous value. If the previous value is already below the gate's value,
+doctor checks write access and effective `CAP_SYS_RESOURCE` without changing
+the adjustment. The check details report which method was used. Default `run`
+refuses to start if it cannot open both watcher files or set its OOM adjustment.
+
+On macOS, doctor checks root privilege, the ES edge executable, and its
+Endpoint Security entitlement.
 
 **Flags:**
 - `--format json` — output as JSON
 
+<!-- WO-334@v1: show the additional check with the established JSON fields. -->
 **JSON output:**
 ```json
 {
@@ -59,7 +83,9 @@ and its Endpoint Security entitlement on macOS. Run it first.
   "source": {"repo": "obstalabs/bulwark"},
   "checks": [
     {"name": "os-linux", "status": "pass", "ok": true, "required": true, "detail": "Linux"},
-    {"name": "root-or-cap", "status": "pass", "ok": true, "required": true, "detail": "running as root (CAP_SYS_ADMIN available)"},
+    {"name": "root-or-cap", "status": "pass", "ok": true, "required": true, "detail": "fanotify probe passed (permission mark installed and released)"},
+    {"name": "cgroup-v2", "status": "pass", "ok": true, "required": true, "detail": "cgroup v2 scope can be created and reaped, and cgroup.procs and cgroup.events can be opened; run attributes processes by cgroup membership"},
+    {"name": "oom-protection", "status": "pass", "ok": true, "required": true, "detail": "/proc/self/oom_score_adj: wrote the gate adjustment and restored the previous value"},
     {"name": "kernel", "status": "pass", "ok": true, "required": false, "detail": "6.12.0"},
     {"name": "landlock", "status": "pass", "ok": true, "required": false, "detail": "Landlock available (--hardened supported)"}
   ]
