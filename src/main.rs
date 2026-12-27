@@ -4477,6 +4477,9 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
             // WO-224@v1: allow-list runs execute with the same prepared environment.
             // WO-224: pass the worker environment through the allow-list entry point.
             prepared_worker,
+            // WO-328@v2: the allow-list route has no integrity run record.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
         )
         .map(|o| o.exit_code);
     }
@@ -4677,13 +4680,18 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
     // operator acknowledges the edit with `bulwark reset`.
     let policy = snapshot.as_ref().map(|s| s.record.clone());
     let run_ctx = integrity::RunContext { policy, objects };
-    let mut store = integrity::Store::load(&state_path);
-    let verdict = integrity::evaluate(store.prior(), &run_ctx);
-    if let integrity::Integrity::Tainted(reason) = &verdict {
+    // WO-328@v2: register a live run while retaining the existing taint banner and receipt.
+    let (run, verdict) = integrity::Run::start(&state_path, &run_ctx, |verdict| {
+        // WO-328@v2: only tainted verdicts emit the existing warning and receipt.
+        let integrity::Integrity::Tainted(reason) = verdict else {
+            return Ok(());
+        };
+        // WO-328@v2: render the same detected reason in the warning and audit receipt.
         let desc = reason.describe();
         eprintln!("[bulwark] INTEGRITY TAINTED: {desc} — protected reads require fresh consent; clear with `bulwark reset`");
         // One audit receipt for the taint, so the decision is on the record.
         // WO-317: keep the human integrity line outside the per-open SSH file.
+        // WO-328@v2: keep the receipt open before registration so a receipt error leaves no run record.
         let mut log = ReceiptLog::new(if ssh_receipts { None } else { args.receipts })?;
         log.record(&Receipt {
             pid: std::process::id() as i32,
@@ -4697,14 +4705,9 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
             source: receipt::ReceiptSource::Integrity,
             would_deny: false, // WO-240@v1: only watch receipts carry the flag.
         });
-    }
+        Ok(())
+    })?;
     let tainted = verdict.is_tainted();
-    // Record this run's context (generation bump, clean marker cleared). A hard
-    // kill from here on skips the post-run clean marker, so the next launch sees
-    // an unclean restart — exactly the signal we want.
-    store
-        .begin_run(&run_ctx, &verdict)
-        .with_context(|| format!("cannot write integrity state {}", state_path.display()))?;
 
     // Build the consent provider for protected opens. `static` denies by
     // default (no prompt); `socket` asks the operator off-band. The socket
@@ -4731,6 +4734,9 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
                 // WO-224@v1: use the prepared environment with static consent.
                 // WO-224: keep the static gate's worker on the shared exec path.
                 prepared_worker,
+                // WO-328@v2: the state lock is already released; forked children only inherit this run lock.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Some(run.record_fd()),
             )
             .map(|o| o.exit_code)
         }
@@ -4769,6 +4775,9 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
                     // WO-224@v1: use the prepared worker after binding the consent socket.
                     // WO-224: keep the consent provider and the child's environment independent.
                     prepared_worker,
+                    // WO-328@v2: keep the run lock in the supervisor only.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Some(run.record_fd()),
                 )?
             };
             // Persist any deny-forever decisions as protected globs so they
@@ -4778,16 +4787,15 @@ fn cmd_run(args: RunArgs) -> Result<i32> {
         }
         // WO-224@v1: pass the prepared worker through remote consent setup.
         // WO-224: preserve the dispatch-directory fallback at remote worker exec.
-        ConsentMode::Remote => cmd_run_remote(&protected, &mark_paths, &args, prepared_worker),
+        // WO-328@v2: keep remote setup refusals on the normal cleanup path.
+        ConsentMode::Remote => {
+            cmd_run_remote(&protected, &mark_paths, &args, prepared_worker, &run)
+        }
     };
 
-    // Reaching here means the supervisor exited normally (child exited or a
-    // trapped termination signal drained-and-denied). Record the clean shutdown
-    // so the NEXT launch does not see this run as an unclean restart. A hard kill
-    // (SIGKILL/crash/OOM/power loss) never reaches this line — by design. Best
-    // effort: a state-write failure must not change the run's exit code.
-    if let Err(e) = store.mark_clean_shutdown() {
-        eprintln!("[bulwark] warn: could not record clean shutdown: {e}");
+    // WO-328@v2: end only paths that reach normal cleanup and keep newer state from other runs.
+    if let Err(e) = run.finish() {
+        eprintln!("[bulwark] warn: could not record clean shutdown: {e:#}");
     }
     // WO-317: the gate has dropped its log, so this states what an SSH run failed to persist.
     receipt::report_ssh_record_loss();
@@ -5086,6 +5094,8 @@ fn cmd_watch(
         Some(&path),
         command,
         worker,
+        // WO-328@v2: record-only watch has no integrity run record.
+        None,
     )?;
     eprintln!("[bulwark] watch report from {}:", path.display());
     audit::report(&path, json)?;
@@ -5150,13 +5160,9 @@ fn cmd_reset(state: Option<&Path>) -> Result<()> {
     let state_path = state
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(integrity::DEFAULT_STATE_PATH));
-    let mut store = integrity::Store::load(&state_path);
-    match store.taint_reason() {
+    // WO-328@v2: acknowledge under the state lock and keep the records of live runs.
+    match integrity::reset(&state_path)? {
         Some(reason) => {
-            let reason = reason.to_string();
-            store
-                .clear()
-                .with_context(|| format!("cannot clear taint in {}", state_path.display()))?;
             println!("[bulwark] integrity taint cleared (was: {reason})");
         }
         None => {
@@ -5523,10 +5529,13 @@ fn cmd_run_remote(
     // WO-224@v1: share the worker exec environment with local supervised runs.
     // WO-224: keep the prepared values through remote consent setup.
     worker: Option<Worker>,
+    // WO-328@v2: pass the run lock to the Linux watcher for immediate close after fork.
+    run: &integrity::Run,
 ) -> Result<i32> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (protected, mark_paths, args, worker);
+        // WO-328@v2: the unsupported platform never forks a supervised process.
+        let _ = (protected, mark_paths, args, worker, run);
         anyhow::bail!(
             "remote consent is not implemented on this platform yet — \
              bulwark refuses to run a remote-gated agent without the Linux fanotify verdict lane"
@@ -5684,6 +5693,8 @@ fn cmd_run_remote(
             args.receipts,
             args.command,
             worker,
+            // WO-328@v2: the remote crash watcher must close the inherited record too.
+            Some(run.record_fd()),
         );
         // WO-209@v1: the run is over; the liveness watchdog must not outlive it.
         keepalive_stop.store(true, Ordering::SeqCst);

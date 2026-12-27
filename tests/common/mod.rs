@@ -6,6 +6,88 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+// WO-328@v2: re-enter one test under a watchdog that survives the original harness.
+#[allow(dead_code)] // Only the integrity suite uses this runner.
+pub fn isolated_integrity_test(name: &str) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    panic!("{name} requires Linux mount and PID namespaces");
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // WO-328@v2: run the body only after namespace setup has execed the child harness.
+        const CHILD: &str = "INTEGRITY_TEST_NAMESPACE";
+        if std::env::var_os(CHILD).is_some_and(|child| child == name) {
+            assert_eq!(std::process::id(), 1, "expected private PID namespace init");
+            return true;
+        }
+
+        // WO-328@v2: select exactly one scenario in the child harness.
+        let (_, test) = name.split_once("::").expect("qualified test name");
+        // WO-328@v2: set up the namespace's cgroup view and unmarked workspace before re-entry.
+        const SETUP: &str = r#"
+mount -t cgroup2 none /sys/fs/cgroup
+test "$(stat -c %i /sys/fs/cgroup)" = "$INTEGRITY_CGROUP_INODE"
+mount -t tmpfs -o size=16m tmpfs /dev/shm
+exec "$@"
+"#;
+        // WO-328@v2: put the namespace init and all gates, workers and watchers in one cgroup tree.
+        const ENTER: &str = r#"
+# Verify the private cgroup mount against the test subtree's inode.
+INTEGRITY_CGROUP_INODE=$(stat -c %i "$1")
+export INTEGRITY_CGROUP_INODE
+printf '%s\n' "$$" > "$1/cgroup.procs"
+shift
+exec unshare --mount --propagation private --mount-proc --cgroup --pid --fork \
+    --kill-child=SIGKILL -- sh -ceu "$@"
+"#;
+        // WO-328@v2: keep the deadline and emergency cleanup outside the namespace and test harness.
+        const WATCH: &str = r#"
+# Separate the nested gate scopes even when namespace PIDs repeat.
+scope=$(mktemp -d /sys/fs/cgroup/integrity-test.XXXXXXXX)
+# Kill the entire test cgroup tree and wait for it to drain before removal.
+cleanup() {
+    if [ -e "$scope/cgroup.kill" ]; then
+        printf '1\n' > "$scope/cgroup.kill"
+    fi
+    timeout 5s sh -c '
+        until find "$1" -depth -type d -exec rmdir {} + 2>/dev/null; do sleep 0.05; done
+    ' sh "$scope"
+}
+trap cleanup EXIT
+test -w "$scope/cgroup.kill"
+enter=$1
+shift
+# Killing unshare kills namespace init and thus every process in its PID namespace.
+timeout --foreground --signal=KILL 90s sh -ceu "$enter" sh "$scope" "$@"
+"#;
+        // WO-328@v2: start a dedicated watchdog process for the selected test.
+        let mut watchdog = Command::new("sh");
+        watchdog
+            .args(["-ceu", WATCH, "sh", ENTER, SETUP, "sh"])
+            .arg(std::env::current_exe().expect("locate test harness"))
+            .args(["--exact", test, "--include-ignored", "--nocapture"])
+            .env(CHILD, name);
+        // WO-328@v2: detach the watchdog from harness process-group signals before it starts work.
+        unsafe {
+            watchdog.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        // WO-328@v2: timeouts, setup failures and child assertion failures all fail the outer test.
+        let status = watchdog.status().expect("launch isolation watchdog");
+        assert!(
+            status.success(),
+            "{name} isolation or scenario failed: {status}"
+        );
+        false
+    }
+}
+
 // WO-158@v1: bound cleanup while the crash watcher empties a killed run's scope.
 const SCOPE_CLEANUP_BOUND: Duration = Duration::from_secs(10);
 // WO-158@v1: avoid a busy loop while waiting for the cgroup state to settle.

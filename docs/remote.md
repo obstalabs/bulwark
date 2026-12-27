@@ -399,9 +399,13 @@ depend on a running gate (above).
 This is the first slice of the remote tier, proven end-to-end. It is not yet the
 finished production trust channel:
 
-- Starting a second run on a host while another is still alive can print
-  `INTEGRITY TAINTED` although nothing is wrong: the first has not yet recorded
-  a clean shutdown. `bulwark reset`, once both have ended, clears it.
+<!-- WO-328@v2: describe host-side taint and acknowledgements during overlapping runs. -->
+- Concurrent supervised runs can share the host's integrity state. A run enters
+  tainted mode when it finds an abandoned or unverifiable run record, a change
+  in protected object identity, or a change in the same project's policy. The
+  launch is refused and the state is tainted if the records directory cannot
+  be checked. After review, `bulwark reset` clears the taint, removes abandoned
+  records, and preserves the records of live runs.
 
 <!-- WO-110: state the shipped refusal without claiming a privileged FIFO proof. -->
 <!-- WO-114: the refusal covers --auto. -->

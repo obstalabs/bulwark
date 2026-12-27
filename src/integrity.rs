@@ -11,9 +11,10 @@
 //! every protected object) in a small persistent state file. On the next run it
 //! detects two failure signals:
 //!
-//! 1. **Unclean restart** — the previous run never wrote its clean-shutdown
-//!    marker (it was killed or crashed mid-flight, while events may have been
-//!    outstanding).
+//! 1. **Unclean restart** — a previous run left an unlocked run record, or
+//!    the run records cannot be trusted. Concurrent supervisors hold their own
+//!    record locks for the duration of supervision.
+// WO-328@v2: detect abandoned records even when other supervisors are live.
 //! 2. **Object-identity drift** — a protected path now resolves to a different
 //!    `(dev, ino)`, or the policy loaded for the same project has a different
 //!    digest (WO-117: an in-tree agent can rewrite `Bulwark.toml`; bulwark gates
@@ -37,6 +38,13 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
+};
+
+// WO-328@v2: validate sidecar ownership and bound advisory-lock acquisition.
+use std::{
+    ffi::CStr,
+    os::{fd::IntoRawFd, unix::fs::MetadataExt},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -320,9 +328,11 @@ pub struct State {
     /// Monotonic run counter. A grant minted in one generation never authorizes
     /// a read in another — restarts always start a new generation.
     pub generation: u64,
-    /// Set only when the run shut down gracefully (child exit or trapped
-    /// SIGTERM/SIGINT/SIGHUP). A hard kill or crash leaves this false.
+    // WO-328@v2: retain the legacy marker for readers that predate run records.
+    /// False while runs are live or their shutdown records are unresolved.
     pub clean_shutdown: bool,
+    // WO-328@v2: only state written before this field uses the legacy marker.
+    pub liveness: Option<Liveness>,
     // WO-117: keyed history, merged on every run and never replaced wholesale,
     // so a --protect-only run or a different project cannot erase a baseline.
     // Defaulted so pre-digest state files (which carried a fixed epoch field)
@@ -332,6 +342,13 @@ pub struct State {
     pub objects: Vec<ObjId>,
     /// Sticky taint description. `Some` until an operator runs `bulwark reset`.
     pub tainted: Option<String>,
+}
+
+// WO-328@v2: identify the on-disk protocol used to judge liveness.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Liveness {
+    Records,
 }
 
 // WO-13@v1: detect unclean restarts and protected-object identity drift.
@@ -355,8 +372,8 @@ pub fn evaluate(prior: Option<&State>, current: &RunContext) -> Integrity {
         return Integrity::Tainted(TaintReason::Persisted);
     }
 
-    // The previous run never recorded a clean shutdown — it was killed or crashed.
-    if !prior.clean_shutdown {
+    // WO-328@v2: a false marker in record-based state also describes healthy live runs.
+    if prior.liveness.is_none() && !prior.clean_shutdown {
         return Integrity::Tainted(TaintReason::UncleanRestart);
     }
 
@@ -402,7 +419,8 @@ pub fn evaluate(prior: Option<&State>, current: &RunContext) -> Integrity {
 
 // WO-13@v1: mediate all reads and writes of persistent integrity state.
 /// Owns the persistent state file and mediates reads/writes to it.
-pub struct Store {
+// WO-328@v2: keep raw state I/O internal to the synchronized lifecycle.
+struct Store {
     path: PathBuf,
     /// The prior recorded state. `None` on the first run (no file yet), so it is
     /// never mistaken for an unclean restart.
@@ -642,17 +660,22 @@ impl Store {
     /// Begin a new run: bump the generation, clear the clean marker, and record
     /// this run's context. If the run is tainted, the reason is made sticky so it
     /// survives until `bulwark reset`.
-    pub fn begin_run(&mut self, ctx: &RunContext, integrity: &Integrity) -> Result<u64> {
+    // WO-328@v2: record the liveness protocol and carry forward a prior taint.
+    fn begin_run(&mut self, ctx: &RunContext, integrity: &Integrity) -> Result<()> {
         let generation = self
             .state
             .as_ref()
             .map(|s| s.generation)
             .unwrap_or(0)
             .saturating_add(1);
-        let tainted = match integrity {
-            Integrity::Tainted(r) => Some(r.describe()),
-            Integrity::Clean => None,
-        };
+        // WO-328@v2: keep the original sticky reason in state across later runs.
+        let tainted = self
+            .taint_reason()
+            .map(str::to_owned)
+            .or_else(|| match integrity {
+                Integrity::Tainted(reason) => Some(reason.describe()),
+                Integrity::Clean => None,
+            });
         // WO-117: upsert this run's policy record and keep every other key, so
         // the baseline for one project survives runs of another (or none).
         let mut policies = self
@@ -669,21 +692,20 @@ impl Store {
         self.state = Some(State {
             generation,
             clean_shutdown: false,
+            // WO-328@v2: new states use advisory locks as proof of liveness.
+            liveness: Some(Liveness::Records),
             policies,
             objects: ctx.objects.clone(),
             tainted,
         });
-        self.save()?;
-        Ok(generation)
+        self.save()
     }
 
     // WO-13@v1: mark only normally completed supervision as clean shutdown.
-    /// Record a clean shutdown. Called by the supervisor on any normal exit
-    /// (child exited or a trapped termination signal). A hard kill skips this, so
-    /// the next run sees an unclean restart.
-    pub fn mark_clean_shutdown(&mut self) -> Result<()> {
+    // WO-328@v2: write only the compatibility marker on freshly loaded state.
+    fn mark_clean_shutdown(&mut self, no_other_records: bool) -> Result<()> {
         if let Some(s) = self.state.as_mut() {
-            s.clean_shutdown = true;
+            s.clean_shutdown = no_other_records;
         }
         self.save()
     }
@@ -695,20 +717,54 @@ impl Store {
     }
 
     // WO-13@v1: clear only the acknowledged taint while retaining the baseline.
-    /// Clear the taint marker only (what `bulwark reset` calls). Narrow by
-    /// design: it does not reset the generation, the recorded objects, or the
-    /// clean marker — only the operator acknowledgement.
-    pub fn clear(&mut self) -> Result<()> {
+    // WO-328@v2: acknowledge dead records and keep the legacy marker false during live runs.
+    fn clear(&mut self, no_live_records: bool) -> Result<()> {
         if let Some(s) = self.state.as_mut() {
             s.tainted = None;
+            s.clean_shutdown = no_live_records;
         }
         self.save()
+    }
+
+    // WO-328@v2: remember unsafe run evidence while preserving any existing taint.
+    fn record_liveness_failure(&mut self, error: &anyhow::Error) -> Result<TaintReason> {
+        // WO-328@v2: use the same reason for sticky state and operator diagnostics.
+        let reason = records_taint(&self.path, error);
+        self.state
+            .get_or_insert_with(State::default)
+            .tainted
+            .get_or_insert_with(|| reason.describe());
+        self.save()?;
+        Ok(reason)
+    }
+
+    // WO-328@v2: an unreadable run directory taints even when we must refuse the transaction.
+    fn scan_records(
+        &mut self,
+        lock: &StateLock,
+        // WO-328@v2: skip the caller’s record only during normal shutdown.
+        own: Option<&CStr>,
+    ) -> Result<(Records, RecordScan)> {
+        // WO-328@v2: validate and enumerate the same pinned directory before using any records.
+        let result = lock.records().and_then(|records| {
+            // WO-328@v2: a partial scan cannot establish liveness for the whole directory.
+            let scan = records.scan(own)?;
+            Ok((records, scan))
+        });
+        match result {
+            Ok(records) => Ok(records),
+            Err(error) => anyhow::bail!("{}", self.record_liveness_failure(&error)?.describe()),
+        }
     }
 
     // WO-13@v1: persist the current integrity record before returning to callers.
     /// Persist the current state (no-op if there is nothing recorded yet),
     /// creating the parent directory if needed.
-    fn save(&self) -> Result<()> {
+    // WO-328@v2: mark every write, or a false marker saved during a live run reads as a crash.
+    fn save(&mut self) -> Result<()> {
+        if let Some(s) = self.state.as_mut() {
+            s.liveness = Some(Liveness::Records);
+        }
         if let Some(reason) = &self.save_blocked {
             anyhow::bail!(reason.clone());
         }
@@ -720,6 +776,415 @@ impl Store {
         atomic_write_state(&self.path, body.as_bytes())
             .with_context(|| format!("cannot write state file {}", self.path.display()))
     }
+}
+
+// WO-328@v2: prevent a stuck state transaction from blocking a supervisor indefinitely.
+const STATE_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+// WO-328@v2: identify the state sidecars without changing the state path or its extension.
+fn sidecar_name(name: &std::ffi::OsStr, suffix: &str) -> CString {
+    // WO-328@v2: preserve non-UTF-8 state filenames.
+    let mut sidecar = name.to_os_string();
+    sidecar.push(suffix);
+    // State paths have already passed open_state_parent; callers validate the basename.
+    CString::new(sidecar.as_bytes()).expect("validated state basename")
+}
+
+// WO-328@v2: trust only regular files owned by the supervisor and safe from group/other writes.
+fn open_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> Result<File> {
+    // WO-328@v2: reject a symlink and avoid blocking on an unexpected special file.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // WO-328@v2: validate the opened inode before interpreting the flock result.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // WO-328@v2: enforce the type, effective owner and write restrictions on the descriptor.
+    let meta = file.metadata()?;
+    // WO-328@v2: any reader can hold a flock; a new file passes, as umask only clears bits of 0600.
+    anyhow::ensure!(
+        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "{:?} must be a regular file owned by the effective user with no group or other access; \
+         remove it or set mode 0600",
+        name.to_string_lossy()
+    );
+    // WO-328@v2: initialize newly created lock files to 0600 even under a restrictive umask.
+    if flags & libc::O_EXCL != 0 && unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
+// WO-328@v2: a kernel-held exclusive lock is the only proof of run liveness.
+fn try_lock(file: &File) -> std::io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    // WO-328@v2: distinguish contention from an unsupported or interrupted operation.
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+// WO-328@v2: serialize state operations on a stable inode across state-file replacement.
+struct StateLock {
+    // WO-328@v2: use the same parent descriptor for all sidecar operations in this transaction.
+    parent: File,
+    // WO-328@v2: derive both sidecar names from the same validated basename.
+    name: OsString,
+    // WO-328@v2: release the lock only when the state transaction ends.
+    _lock: File,
+}
+
+// WO-328@v2: acquire the lock before loading state, including for reset and shutdown.
+impl StateLock {
+    // WO-328@v2: bound contention and include the lock pathname in every acquisition error.
+    fn acquire(path: &Path) -> Result<Self> {
+        // WO-328@v2: show the operator which path blocked the transaction.
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        (|| {
+            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            // WO-328@v2: open sidecars relative to the pinned state parent.
+            let (parent, _, name) = open_state_parent(path)?;
+            // WO-328@v2: reject invalid names before deriving the sidecars.
+            anyhow::ensure!(
+                !name.as_bytes().contains(&0),
+                "state filename contains a NUL byte"
+            );
+            // WO-328@v2: create the lock securely, or reuse its stable inode.
+            let lock_name = sidecar_name(&name, ".lock");
+            // WO-328@v2: use exclusive creation to distinguish new files from existing locks.
+            let lock = match open_lock_file(
+                &parent,
+                &lock_name,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            ) {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    open_lock_file(&parent, &lock_name, libc::O_RDWR)?
+                }
+                result => result?,
+            };
+            // WO-328@v2: use monotonic elapsed time for a bounded nonblocking retry.
+            let deadline = Instant::now() + STATE_LOCK_WAIT;
+            loop {
+                match try_lock(&lock) {
+                    Ok(true) => {
+                        return Ok(Self {
+                            parent,
+                            name,
+                            _lock: lock,
+                        })
+                    }
+                    Ok(false) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error.into()),
+                }
+                // WO-328@v2: cap each retry delay by the remaining lock wait budget.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(
+                    !remaining.is_zero(),
+                    "timed out waiting for exclusive access"
+                );
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+        })()
+        .with_context(|| format!("integrity state lock {}", Path::new(&lock_path).display()))
+    }
+
+    // WO-328@v2: pin the run-record directory and validate it before enumerating entries.
+    fn records(&self) -> Result<Records> {
+        // WO-328@v2: locate the ledger alongside the state lock.
+        let name = sidecar_name(&self.name, ".runs");
+        // WO-328@v2: create the ledger with access restricted to its owner.
+        if unsafe { libc::mkdirat(self.parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            // WO-328@v2: only an existing entry can safely proceed to validation.
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+        }
+        // WO-328@v2: refuse a directory symlink before reading any entries.
+        let fd = unsafe {
+            libc::openat(
+                self.parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // WO-328@v2: keep probing and unlinking anchored to the checked directory.
+        let dir = unsafe { File::from_raw_fd(fd) };
+        // WO-328@v2: enforce private permissions and effective ownership on the directory itself.
+        let meta = dir.metadata()?;
+        anyhow::ensure!(
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
+            "expected a directory owned by the effective user with mode 0700"
+        );
+        Ok(Records(dir))
+    }
+}
+
+// WO-328@v2: hold the validated directory open for scans and record updates.
+struct Records(File);
+
+// WO-328@v2: keep scan failures distinct from dead runs that may be removed.
+#[derive(Default)]
+struct RecordScan {
+    // WO-328@v2: clean shutdown requires no other live runs.
+    live: bool,
+    // WO-328@v2: reap only files that were opened, validated and locked.
+    dead: Vec<CString>,
+    // WO-328@v2: one untrusted entry is sufficient to taint.
+    untrusted: Option<anyhow::Error>,
+}
+
+// WO-328@v2: own the directory stream while using portable descriptor-relative enumeration.
+struct RecordEntries(*mut libc::DIR);
+
+// WO-328@v2: close the enumeration descriptor on every return path.
+impl Drop for RecordEntries {
+    // WO-328@v2: fdopendir owns its descriptor until closedir.
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+// WO-328@v2: inspect only entries in the validated directory inode.
+impl Records {
+    // WO-328@v2: probe each other record without blocking and retain unsafe entries.
+    fn scan(&self, own: Option<&CStr>) -> Result<RecordScan> {
+        // WO-328@v2: use a fresh open description for each directory scan.
+        let fd = unsafe {
+            libc::openat(
+                self.0.as_raw_fd(),
+                b".\0".as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // WO-328@v2: keep RAII ownership until fdopendir accepts the descriptor.
+        let dir = unsafe { File::from_raw_fd(fd) };
+        // WO-328@v2: enumerate by descriptor so even a replaced path cannot redirect the scan.
+        let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // WO-328@v2: transfer ownership only after fdopendir has accepted the descriptor.
+        let _ = dir.into_raw_fd();
+        // WO-328@v2: guard the directory stream even when iteration fails partway through.
+        let entries = RecordEntries(stream);
+        // WO-328@v2: accumulate trusted liveness separately from unverifiable entries.
+        let mut scan = RecordScan::default();
+        loop {
+            // WO-328@v2: use the portable directory-entry buffer for a bounded local filename.
+            let mut entry = std::mem::MaybeUninit::<libc::dirent>::uninit();
+            // WO-328@v2: distinguish a directory read error from exhaustion.
+            let mut result = std::ptr::null_mut();
+            // WO-328@v2: readdir_r reports errors directly on both supported platforms.
+            let rc = unsafe { libc::readdir_r(entries.0, entry.as_mut_ptr(), &mut result) };
+            if rc != 0 {
+                return Err(std::io::Error::from_raw_os_error(rc).into());
+            }
+            if result.is_null() {
+                return Ok(scan);
+            }
+            // WO-328@v2: ignore dot entries and the record that this process already holds.
+            let name = unsafe { CStr::from_ptr((*result).d_name.as_ptr()) };
+            if matches!(name.to_bytes(), b"." | b"..") || Some(name) == own {
+                continue;
+            }
+            // WO-328@v2: use an independent open description to test another run's flock.
+            let probe = open_lock_file(&self.0, name, libc::O_RDWR)
+                .and_then(|file| try_lock(&file).map_err(Into::into));
+            match probe {
+                Ok(true) => scan.dead.push(name.to_owned()),
+                Ok(false) => scan.live = true,
+                Err(error) => {
+                    scan.untrusted.get_or_insert_with(|| {
+                        error.context(format!(
+                            "cannot trust run record {:?}",
+                            name.to_string_lossy()
+                        ))
+                    });
+                }
+            }
+        }
+    }
+
+    // WO-328@v2: remove a record without following it, while the state lock excludes other writers.
+    fn remove(&self, name: &CStr) -> Result<()> {
+        if unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("cannot remove run record {:?}", name.to_string_lossy()));
+        }
+        Ok(())
+    }
+
+    // WO-328@v2: take the owning lock before another start can inspect the new record.
+    fn create(&self) -> Result<(CString, File)> {
+        // WO-328@v2: exclusive creation protects uniqueness; the name conveys no liveness.
+        let name = CString::new(format!(
+            "run-{}-{}",
+            std::process::id(),
+            next_state_file_timestamp()
+        ))
+        .expect("numeric run record name");
+        // WO-328@v2: keep this open description for the entire supervised run.
+        let file = open_lock_file(&self.0, &name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
+            .with_context(|| format!("cannot create run record {:?}", name.to_string_lossy()))?;
+        anyhow::ensure!(try_lock(&file)?, "new run record was already locked");
+        // WO-328@v2: make the new record inode durable before syncing its directory entry.
+        file.sync_all().context("cannot sync run record")?;
+        self.0
+            .sync_all()
+            .context("cannot sync run records directory")?;
+        Ok((name, file))
+    }
+}
+
+// WO-328@v2: retain fail-closed evidence when the run ledger cannot be checked.
+fn records_taint(path: &Path, error: &anyhow::Error) -> TaintReason {
+    TaintReason::UncleanState(format!(
+        "unclean-state: cannot verify run records for {}: {error:#}",
+        path.display()
+    ))
+}
+
+// WO-328@v2: represent a run by its own still-locked record.
+pub struct Run {
+    // WO-328@v2: reacquire the state lock and reload this path at shutdown.
+    path: PathBuf,
+    // WO-328@v2: unlink only the record created by this run.
+    name: CString,
+    // WO-328@v2: close without unlink on drop, including an early supervisor refusal.
+    record: File,
+}
+
+// WO-328@v2: put state transactions on either side of the long-lived run lock.
+impl Run {
+    // WO-328@v2: evaluate, persist and register under one state lock.
+    pub fn start(
+        path: &Path,
+        context: &RunContext,
+        report: impl FnOnce(&Integrity) -> Result<()>,
+    ) -> Result<(Self, Integrity)> {
+        // WO-328@v2: protect state reads and record probes before evaluating integrity.
+        let lock = StateLock::acquire(path)?;
+        // WO-328@v2: use the latest baseline after acquiring the lock.
+        let mut store = Store::load(path);
+        // WO-328@v2: a run needs a verifiable directory before it can register.
+        let (records, scan) = store.scan_records(&lock, None)?;
+        // WO-328@v2: consult the ledger before policy and object drift, preserving prior taint.
+        let verdict = if let Some(error) = &scan.untrusted {
+            Integrity::Tainted(records_taint(path, error))
+        } else if !scan.dead.is_empty() && store.taint_reason().is_none() {
+            Integrity::Tainted(TaintReason::UncleanRestart)
+        } else {
+            evaluate(store.prior(), context)
+        };
+        report(&verdict)?;
+        // WO-328@v2: persist taint before removing any evidence of an abandoned run.
+        store
+            .begin_run(context, &verdict)
+            .with_context(|| format!("cannot write integrity state {}", path.display()))?;
+        for name in &scan.dead {
+            records.remove(name)?;
+        }
+        // WO-328@v2: only release the state lock after taking this run's record lock.
+        let (name, record) = records.create()?;
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                name,
+                record,
+            },
+            verdict,
+        ))
+    }
+
+    // WO-328@v2: let fork-only children close the inherited lock immediately.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn record_fd(&self) -> std::os::fd::RawFd {
+        self.record.as_raw_fd()
+    }
+
+    // WO-328@v2: remove this record under lock while preserving all newer state.
+    pub fn finish(self) -> Result<()> {
+        // WO-328@v2: a failed lock acquisition leaves the record for the next run to detect.
+        let lock = StateLock::acquire(&self.path)?;
+        // WO-328@v2: the start snapshot never participates in this update.
+        let mut store = Store::load(&self.path);
+        // WO-328@v2: count other records without interpreting our own lock as another run.
+        let (records, scan) = store.scan_records(&lock, Some(&self.name))?;
+        if let Some(error) = &scan.untrusted {
+            store.record_liveness_failure(error)?;
+        }
+        records.remove(&self.name)?;
+        records
+            .0
+            .sync_all()
+            .context("cannot sync run records directory")?;
+        store
+            .mark_clean_shutdown(!scan.live && scan.dead.is_empty() && scan.untrusted.is_none())?;
+        // WO-328@v2: retain the owning lock until unlink and the state update are complete.
+        drop(self.record);
+        Ok(())
+    }
+}
+
+// WO-328@v2: acknowledge abandoned records without breaking liveness for current runs.
+pub fn reset(path: &Path) -> Result<Option<String>> {
+    // WO-328@v2: serialize acknowledgement against starts and shutdowns.
+    let lock = StateLock::acquire(path)?;
+    // WO-328@v2: use the latest state so no acknowledgment is lost to a concurrent save.
+    let mut store = Store::load(path);
+    // WO-328@v2: verify the ledger before removing any shutdown evidence.
+    let (records, scan) = store.scan_records(&lock, None)?;
+    if let Some(error) = scan.untrusted {
+        anyhow::bail!("{}", store.record_liveness_failure(&error)?.describe());
+    }
+    // WO-328@v2: report acknowledgement even if the abandoned run has not yet been observed.
+    let reason = store.taint_reason().map(str::to_owned).or_else(|| {
+        // WO-328@v2: acknowledge a legacy unclean marker when reset precedes migration.
+        let legacy_unclean = store
+            .prior()
+            .is_some_and(|s| s.liveness.is_none() && !s.clean_shutdown);
+        (!scan.dead.is_empty() || legacy_unclean).then(|| TaintReason::UncleanRestart.describe())
+    });
+    for name in &scan.dead {
+        records.remove(name)?;
+    }
+    if !scan.dead.is_empty() {
+        records
+            .0
+            .sync_all()
+            .context("cannot sync run records directory")?;
+    }
+    store
+        .clear(!scan.live)
+        .with_context(|| format!("cannot clear taint in {}", path.display()))?;
+    Ok(reason)
 }
 
 // WO-13@v1: verify restart, drift, persistence, and taint precedence.
@@ -773,6 +1238,8 @@ mod tests {
         State {
             generation: 1,
             clean_shutdown: true,
+            // WO-328@v2: these pure evaluation fixtures exercise the legacy marker.
+            liveness: None,
             policies: vec![policy(KEY, &tag.to_string())],
             objects,
             tainted: None,
@@ -810,10 +1277,9 @@ mod tests {
 
     // WO-117: one full clean run against the store: evaluate, record, shut down.
     fn cycle(path: &Path, c: &RunContext) -> Integrity {
-        let mut store = Store::load(path);
-        let verdict = evaluate(store.prior(), c);
-        store.begin_run(c, &verdict).unwrap();
-        store.mark_clean_shutdown().unwrap();
+        // WO-328@v2: exercise the same record start and finish as the CLI.
+        let (run, verdict) = Run::start(path, c, |_| Ok(())).unwrap();
+        run.finish().unwrap();
         verdict
     }
 
@@ -909,6 +1375,7 @@ mod tests {
     }
 
     // WO-151@v1: prove each save replaces the state atomically via a new inode.
+    // WO-328@v2: verify the shutdown compatibility write still atomically replaces state.
     #[test]
     fn state_save_replaces_the_file_atomically() {
         use std::os::unix::fs::MetadataExt;
@@ -919,7 +1386,8 @@ mod tests {
         let verdict = evaluate(store.prior(), &current);
         store.begin_run(&current, &verdict).unwrap();
         let before = std::fs::metadata(&path).unwrap().ino();
-        store.mark_clean_shutdown().unwrap();
+        // WO-328@v2: only the compatibility marker changes in this atomic-save assertion.
+        store.mark_clean_shutdown(true).unwrap();
         let after = std::fs::metadata(&path).unwrap().ino();
         assert_ne!(before, after, "state save rewrote the existing inode");
         assert!(
@@ -1135,6 +1603,7 @@ mod tests {
         assert_eq!(evaluate(Some(&prior), &c), Integrity::Clean);
     }
 
+    // WO-328@v2: exercise normal unlink and reload through the run lifecycle.
     #[test]
     fn store_round_trip_begin_then_clean_is_clean_next() {
         // WO-132@v1: collision-free scratch dir instead of the pid-only name.
@@ -1144,10 +1613,8 @@ mod tests {
         let c = ctx(1, vec![obj("/s", 1, 10)]);
 
         // Run 1: begin clean, then mark clean shutdown.
-        let mut s1 = Store::load(&path);
-        let integ1 = evaluate(s1.prior(), &c); // default prior -> generation 0
-        s1.begin_run(&c, &integ1).unwrap();
-        s1.mark_clean_shutdown().unwrap();
+        // WO-328@v2: exercise normal start and shutdown through the record lifecycle.
+        assert_eq!(cycle(&path, &c), Integrity::Clean);
 
         // Run 2: prior was clean, same identity -> clean.
         let s2 = Store::load(&path);
@@ -1158,6 +1625,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // WO-328@v2: exercise abandoned-record recovery and sticky acknowledgement.
     #[test]
     fn store_unclean_then_persist_then_clear() {
         // WO-132@v1: collision-free scratch dir instead of the pid-only name.
@@ -1167,20 +1635,21 @@ mod tests {
         let c = ctx(1, vec![obj("/s", 1, 10)]);
 
         // Run 1: begin but never mark clean (simulated crash).
-        let mut s1 = Store::load(&path);
-        let i1 = evaluate(s1.prior(), &c);
-        s1.begin_run(&c, &i1).unwrap();
-        // no mark_clean_shutdown
+        // WO-328@v2: dropping the lock without removing its record simulates abrupt death.
+        let (first, i1) = Run::start(&path, &c, |_| Ok(())).unwrap();
+        assert_eq!(i1, Integrity::Clean);
+        drop(first);
 
         // Run 2: detects unclean restart, persists the taint sticky.
-        let mut s2 = Store::load(&path);
-        let i2 = evaluate(s2.prior(), &c);
-        assert_eq!(i2, Integrity::Tainted(TaintReason::UncleanRestart));
-        s2.begin_run(&c, &i2).unwrap();
-        s2.mark_clean_shutdown().unwrap(); // even a clean shutdown now...
+        // WO-328@v2: a new transaction detects and reaps the abandoned record.
+        assert_eq!(
+            cycle(&path, &c),
+            Integrity::Tainted(TaintReason::UncleanRestart)
+        );
 
         // Run 3: ...still tainted, because the marker is sticky (Persisted).
-        let mut s3 = Store::load(&path);
+        // WO-328@v2: acknowledgement now reloads state under its own lock.
+        let s3 = Store::load(&path);
         assert!(s3.taint_reason().is_some());
         assert_eq!(
             evaluate(s3.prior(), &c),
@@ -1188,7 +1657,8 @@ mod tests {
         );
 
         // Operator acknowledges.
-        s3.clear().unwrap();
+        // WO-328@v2: acknowledge through the synchronized reset path.
+        reset(&path).unwrap();
 
         // Run 4: clean again.
         let s4 = Store::load(&path);
@@ -1198,6 +1668,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // WO-328@v2: check that reset during a run keeps the object baseline for later drift.
     #[test]
     fn clear_then_redrift_retaints() {
         // WO-132@v1: collision-free scratch dir instead of the pid-only name.
@@ -1205,22 +1676,20 @@ mod tests {
         let path = dir.join("state.toml");
 
         let c1 = ctx(1, vec![obj("/s", 1, 10)]);
-        let mut s1 = Store::load(&path);
-        let i1 = evaluate(s1.prior(), &c1);
-        s1.begin_run(&c1, &i1).unwrap();
-        s1.mark_clean_shutdown().unwrap();
+        // WO-328@v2: establish the baseline through a completed run.
+        assert_eq!(cycle(&path, &c1), Integrity::Clean);
 
         // Drift the inode; should taint.
         let c2 = ctx(1, vec![obj("/s", 1, 77)]);
-        let mut s2 = Store::load(&path);
-        let i2 = evaluate(s2.prior(), &c2);
+        // WO-328@v2: retain the run's lock during reset.
+        let (second, i2) = Run::start(&path, &c2, |_| Ok(())).unwrap();
         assert!(matches!(
             i2,
             Integrity::Tainted(TaintReason::ObjectDrift { .. })
         ));
-        s2.begin_run(&c2, &i2).unwrap();
-        s2.clear().unwrap(); // operator clears
-        s2.mark_clean_shutdown().unwrap();
+        // WO-328@v2: reset while the run is live, then finish without restoring taint.
+        reset(&path).unwrap();
+        second.finish().unwrap();
 
         // Re-drift again after clearing -> taints again.
         let c3 = ctx(1, vec![obj("/s", 1, 88)]);
@@ -1230,6 +1699,113 @@ mod tests {
             Integrity::Tainted(TaintReason::ObjectDrift { .. })
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-328@v2: whoever can read the lock file can hold its lock, so a start must refuse it.
+    #[test]
+    fn lock_file_readable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = scratch_state("wo328-lock-mode");
+        let current = ctx(1, vec![]);
+        let lock = dir.join("state.toml.lock");
+        std::fs::write(&lock, b"").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = Run::start(&path, &current, |_| Ok(()))
+            .err()
+            .expect("a lock file with mode 0644 was accepted");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("\"state.toml.lock\"") && error.contains("remove it or set mode 0600"),
+            "{error}"
+        );
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(cycle(&path, &current), Integrity::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-328@v2: a record whose lock another user can hold must taint, not pass for a live run.
+    #[test]
+    fn run_record_readable_by_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = scratch_state("wo328-record-mode");
+        let current = ctx(1, vec![]);
+        assert_eq!(cycle(&path, &current), Integrity::Clean);
+        let record = dir.join("state.toml.runs").join("run-readable");
+        std::fs::write(&record, b"").unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reader = File::open(&record).unwrap();
+        assert!(
+            try_lock(&reader).unwrap(),
+            "a read-only descriptor must be able to hold the lock"
+        );
+        let (run, verdict) = Run::start(&path, &current, |_| Ok(())).unwrap();
+        let Integrity::Tainted(TaintReason::UncleanState(reason)) = &verdict else {
+            panic!("a run record with mode 0644 was trusted: {verdict:?}");
+        };
+        assert!(
+            reason.contains("\"run-readable\"") && reason.contains("remove it or set mode 0600"),
+            "{reason}"
+        );
+        run.finish().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-328@v2: a reset during a live run must not save a marker the next start reads as a crash.
+    #[test]
+    fn reset_of_legacy_state_during_live_run_does_not_taint() {
+        let (dir, path) = scratch_state("wo328-legacy-reset");
+        let current = ctx(1, vec![]);
+        let (live, _) = Run::start(&path, &current, |_| Ok(())).unwrap();
+        std::fs::write(
+            &path,
+            "generation = 1\nclean_shutdown = false\nobjects = []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(Store::load(&path).prior(), &current),
+            Integrity::Tainted(TaintReason::UncleanRestart)
+        );
+        reset(&path).unwrap();
+        assert_eq!(cycle(&path, &current), Integrity::Clean);
+        live.finish().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // WO-328@v2: recording an unverifiable ledger must not save a marker that reads as a crash.
+    #[test]
+    fn ledger_failure_on_legacy_state_does_not_taint_after_reset() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, path) = scratch_state("wo328-legacy-ledger");
+        let current = ctx(1, vec![]);
+        let (live, _) = Run::start(&path, &current, |_| Ok(())).unwrap();
+        std::fs::write(
+            &path,
+            "generation = 1\nclean_shutdown = false\nobjects = []\n",
+        )
+        .unwrap();
+        let ledger = dir.join("state.toml.runs");
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            reset(&path).is_err(),
+            "a run directory with mode 0755 was accepted"
+        );
+        let failed = Store::load(&path);
+        assert!(
+            failed.taint_reason().is_some(),
+            "the failure must still taint"
+        );
+        assert!(
+            failed.prior().unwrap().liveness.is_some(),
+            "the recorded failure reads as legacy state"
+        );
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o700)).unwrap();
+        reset(&path).unwrap();
+        assert_eq!(cycle(&path, &current), Integrity::Clean);
+        live.finish().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -302,6 +302,8 @@ pub trait ConsentDecider {
 // WO-155@v1: keep enforcement active until every supervised process is reaped.
 // WO-224@v1: receive the worker's environment before setting up the Linux gate.
 // WO-224: carry the prepared environment with the credentials through spawn.
+// WO-328@v2: provide the fork-only watcher with the descriptor to close.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     mode: GateMode,
     consent: Option<Box<dyn ConsentDecider + Send>>,
@@ -312,6 +314,8 @@ pub fn run(
     // WO-224@v1: consume the prepared worker for this run.
     // WO-224: keep its exec storage live in the parent across fork.
     worker: Option<crate::Worker>,
+    // WO-328@v2: release the forked copy without affecting the supervisor.
+    run_record: Option<RawFd>,
 ) -> Result<RunOutcome> {
     if command.is_empty() {
         bail!("no command given");
@@ -489,7 +493,8 @@ pub fn run(
     // of an empty scope before this function returns (see below). A panic or any
     // early `?` return drops the guard, closing the write end (EOF) so the
     // watcher REAPS instead of releasing.
-    let gate_watcher = spawn_watcher(scope.as_ref())?;
+    // WO-328@v2: the state lock was released before entering the gate.
+    let gate_watcher = spawn_watcher(scope.as_ref(), run_record)?;
 
     // Fork + exec the supervised command. The supervisor (this process) stays
     // root and holds the fanotify fd; `worker` drops only the agent child. The
@@ -1952,6 +1957,7 @@ fn spawn(
                     libc::_exit(125);
                 }
             }
+            // WO-328@v2: this sweep also closes the run record before worker exec.
             // WO-273@v1: close the inherited table above stderr with one syscall where available.
             // WO-273: use the raw syscall to keep compatibility with older libc versions.
             if libc::syscall(libc::SYS_close_range, 3u32, libc::c_uint::MAX, 0u32) != 0 {
@@ -2020,7 +2026,13 @@ impl WatcherGuard {
 /// `cgroup.kill` where present, else `cgroup.freeze` + a per-pid SIGKILL sweep
 /// until `cgroup.events` reports `populated 0`. Returns the write end (guarded)
 /// for the supervisor to hold; `None` when there is no cgroup scope.
-fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<WatcherGuard>> {
+// WO-328@v2: the watcher must never retain the supervisor's run lock.
+fn spawn_watcher(
+    // WO-328@v2: watch only real cgroup scopes that can outlive the supervisor.
+    scope: Option<&crate::cgroup::CgroupScope>,
+    // WO-328@v2: optional because watch and allow-list runs have no record.
+    run_record: Option<RawFd>,
+) -> Result<Option<WatcherGuard>> {
     // WO-155@v1: fault-injection: a test-only switch disables the watcher so
     // a test can prove the direct-child parent-death signal alone. Compiled in
     // only under the `fault-injection` feature.
@@ -2148,6 +2160,10 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
     if matches!(fork_result, Ok(0)) {
         // Watcher child: raw libc only (no allocation, no panics after fork).
         unsafe {
+            // WO-328@v2: release the inherited run lock before any watcher work.
+            if let Some(fd) = run_record {
+                libc::close(fd);
+            }
             // WO-233@v2: leave the gate's session and discard pending shutdown signals.
             libc::setsid();
             // WO-233@v2: keep the signals blocked if any disposition cannot be installed.

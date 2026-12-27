@@ -205,8 +205,9 @@ or one JSON object with counts and per-decision records.
 
 ### bulwark reset
 
-Clear the integrity taint marker after an unclean restart or object drift, once
-you have reviewed the audit event. Explicit operator acknowledgement.
+<!-- WO-328@v2: describe what reset acknowledges and which records it removes. -->
+After reviewing the integrity audit event, acknowledge the taint and remove any
+abandoned run records. Live runs keep their records.
 
 **Exit codes:**
 - 0: taint cleared (or nothing to clear)
@@ -270,11 +271,13 @@ consent socket of a running `bulwark run --consent socket`.
   that cannot do this. Still distrust "nothing leaked" after an unclean kill, and
   use `--hardened` (Landlock) where this matters — it removes the supervisor from
   the critical path entirely.
-- **Unclean restart / object drift → tainted mode.** After an unclean exit or a
-  protected file changing identity, the next run denies protected reads by default
-  until an operator runs `bulwark reset` (in socket mode an operator can still grant
-  them afresh). Distrust a run that printed `INTEGRITY TAINTED`
-  until it is acknowledged.
+<!-- WO-328@v2: distinguish abandoned run records from healthy overlapping runs. -->
+- **Integrity taint.** Healthy concurrent runs can share state. An abandoned or
+  unverifiable run record, a change in protected object identity, or a change in
+  the same project's policy can taint the state. Tainted runs deny protected reads
+  by default (in socket mode an operator can still grant them afresh). After review,
+  `bulwark reset` acknowledges the taint and removes abandoned records while live
+  runs keep their records.
 - **Not root → the gate cannot enforce.** On Linux, missing `CAP_SYS_ADMIN` makes `run`
   error at setup rather than run ungated; only `--hardened` (Landlock, no consent or
   receipts) launches without it. macOS requires root and the ES setup
