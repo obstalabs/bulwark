@@ -362,6 +362,7 @@ fn remote_directory_canary(parent: &Path) -> String {
 }
 
 // WO-222@v2: exercise existing-path refusals with inert entries and record every reservation.
+// WO-340@v2: superseded: directory and link collisions now hold executable canaries that record any launch.
 #[allow(dead_code)] // Only the remote deploy and hardened suites need transport fixtures.
 pub fn remote_directory_fixture(root: &Path, real_ssh: bool) -> Command {
     use std::os::unix::fs::PermissionsExt;
@@ -371,6 +372,7 @@ pub fn remote_directory_fixture(root: &Path, real_ssh: bool) -> Command {
     fs::create_dir(&parent).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
     // WO-222@v2: the link target only holds a sentinel and belongs to the other UID on the VM.
+    // WO-340@v2: superseded: the link target holds the sentinel and both executable canaries.
     let foreign = parent.join("foreign");
     fs::create_dir(&foreign).unwrap();
     fs::write(foreign.join("sentinel"), "untouched").unwrap();

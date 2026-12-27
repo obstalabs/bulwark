@@ -35,6 +35,24 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+// WO-340@v2: own the login-UID test's scratch directory through any assertion failure.
+struct ScratchCleanup(PathBuf);
+
+// WO-340@v2: remove the scratch directory on normal exit and on unwinding.
+impl Drop for ScratchCleanup {
+    // WO-340@v2: report cleanup errors without masking a test panic.
+    fn drop(&mut self) {
+        // WO-340@v2: surface a leaked directory even if the UID assertions passed.
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            if std::thread::panicking() {
+                eprintln!("remove scratch directory {}: {error}", self.0.display());
+            } else {
+                panic!("remove scratch directory {}: {error}", self.0.display());
+            }
+        }
+    }
+}
+
 const TARGET: &str = "nullbot@localhost";
 
 // WO-210@v2: serialize the VM tests that install the engine at the same path.
@@ -122,8 +140,11 @@ fn ssh_hardened_agent_runs_as_login_uid() {
     let _install = ENGINE_INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     // WO-210@v2: exercise the built binary through the production sudo path.
     let _engine = common::RootEngine::install();
+    // WO-340@v2: register cleanup before invoking the remote command or checking its output.
+    let scratch_dir = ScratchCleanup(scratch("hardened-login-uid"));
     // WO-210@v2: isolate the hardened run's integrity state.
-    let state = scratch("hardened-login-uid").join("state.toml");
+    // WO-340@v2: keep the integrity state under the directory owned by the cleanup guard.
+    let state = scratch_dir.0.join("state.toml");
     // WO-210@v2: read the effective UID from the hardened agent itself.
     let out = Command::new(bin())
         .args(["ssh", TARGET, "--deploy", "never", "--hardened", "--allow"])
