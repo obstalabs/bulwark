@@ -1493,7 +1493,11 @@ esac
             .collect();
         assert_eq!(notices.len(), 1, "{stderr}");
         assert_eq!(lines[0], *notices[0]);
-        assert!(lines[0].contains(&Fixture::stem()), "{stderr}");
+        // WO-340@v2: require the full downloadable filename in the notice.
+        assert!(
+            lines[0].contains(&format!("{}.tar.gz", Fixture::stem())),
+            "{stderr}"
+        );
         assert!(lines[0].contains("github.com") && lines[0].contains("--deploy never"));
         assert!(
             lines[1].starts_with("request https://github.com/"),
@@ -1596,6 +1600,7 @@ fn remote_directory_canary_records_execution() {
 }
 
 // WO-222@v2: assert inert path collisions fail before transferring or executing a gate.
+// WO-340@v2: superseded: the collisions now plant executable canaries to detect accidental execution.
 #[test]
 fn deploy_directory_refusals_without_ssh_or_sudo() {
     use std::os::unix::fs::PermissionsExt;

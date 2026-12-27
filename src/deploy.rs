@@ -763,6 +763,32 @@ fn run_local(cmd: &mut Command, label: &str) -> Result<()> {
     }
 }
 
+// WO-340@v2: make the announcement's source label testable without a download.
+fn gate_download_host(url: &str) -> &str {
+    // WO-340@v2: distinguish local files from network URLs, which allow up to three scheme slashes.
+    let address = match url.find([':', '/', '?', '#', '@']) {
+        Some(end) if url[end..].starts_with(":/") => {
+            if url[..end].eq_ignore_ascii_case("file") {
+                return "a local file";
+            }
+            url[end..]
+                .strip_prefix(":///")
+                .or_else(|| url[end..].strip_prefix("://"))
+                .unwrap_or(&url[end + 2..])
+        }
+        _ => url,
+    };
+    // WO-340@v2: stop at the authority boundary before removing any user information.
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    authority
+        .rsplit('@')
+        .next()
+        // WO-340@v2: omit the delimiter when an empty port selects the default port.
+        .map(|host| host.strip_suffix(':').unwrap_or(host))
+        .filter(|host| !host.is_empty())
+        .unwrap_or("an unknown host")
+}
+
 // WO-84@v1: fetch and verify the matching static gate artifact locally.
 // WO-332@v1: stage a single verified download in a fresh private directory.
 fn fetch_streamable_gate(version: &str, target: &str) -> Result<GatePayload> {
@@ -770,13 +796,8 @@ fn fetch_streamable_gate(version: &str, target: &str) -> Result<GatePayload> {
     let url = dist_url(version, &asset);
     let sha_url = format!("{url}.sha256");
     // WO-332@v1: derive the announced host from the same URL passed to curl.
-    let host = url
-        .split_once("://")
-        .map(|(_, address)| address)
-        .unwrap_or(&url)
-        .split('/')
-        .next()
-        .unwrap_or(&url);
+    // WO-340@v2: isolate source formatting from the download arguments.
+    let host = gate_download_host(&url);
     // WO-332@v1: keep handlers installed until the staging directory has been removed.
     let _signals = DownloadSignals::install()?;
     check_download_stop()?;
@@ -1049,6 +1070,34 @@ pub fn resolve_remote_bulwark(
 mod tests {
     use super::*;
 
+    // WO-340@v2: cover local files, a third slash, credentials, and both authority delimiters.
+    #[test]
+    fn gate_download_host_announces_the_source_without_credentials() {
+        for (url, expected) in [
+            ("https:///x", "x"),
+            ("file:///x", "a local file"),
+            ("https://user:pass@example.test:8443/x", "example.test:8443"),
+            (
+                "https://example.test?next=user:pass@other.test/x",
+                "example.test",
+            ),
+            (
+                "https://example.test#user:pass@other.test/x",
+                "example.test",
+            ),
+            // WO-340@v2: cover empty ports, alternate URL forms, and an absent host.
+            ("https://example.test:/x", "example.test"),
+            ("https://user:pass@example.test:/x", "example.test"),
+            ("https://[::1]:/x", "[::1]"),
+            ("example.test?next=https://other.test", "example.test"),
+            ("https:/example.test/x", "example.test"),
+            ("https://user:pass@/x", "an unknown host"),
+        ] {
+            // WO-340@v2: keep the input URL out of the assertion message.
+            assert_eq!(gate_download_host(url), expected);
+        }
+    }
+
     // WO-222@v2: exercise native stat and force the BSD fallback on every test host.
     #[test]
     fn remote_parent_check_accepts_only_safe_directory_modes() {
@@ -1122,14 +1171,18 @@ mod tests {
             for case in ["collision", "unsafe-parent", "success", "failed-probe"] {
                 // WO-222@v2: map shared memory to an executable, unprivileged scratch parent.
                 let root = crate::test_scratch_dir("deploy-probe");
+                // WO-340@v2: select safe and unsafe parent modes independently of the test umask.
+                let mode = if case == "unsafe-parent" {
+                    0o0775
+                } else {
+                    0o0755
+                };
+                fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
                 // WO-222@v2: locate the probe directory after remapping its parent.
                 let dir = root.join(Path::new(path).file_name().unwrap());
                 if case == "collision" {
                     fs::create_dir(&dir).unwrap();
                     fs::write(dir.join("sentinel"), "untouched").unwrap();
-                }
-                if case == "unsafe-parent" {
-                    fs::set_permissions(&root, fs::Permissions::from_mode(0o0775)).unwrap();
                 }
                 // WO-222@v2: the streamed loader is a harmless executable standing in for memfd.
                 let payload = root.join("payload");

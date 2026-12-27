@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- <!-- WO-340@v2: identify the gate download source without exposing credentials. --> The static gate download notice shows the source host or indicates a local file and omits any URL credentials.
+
 ## [0.13.1] - 2026-12-27
 
 ### Fixed
