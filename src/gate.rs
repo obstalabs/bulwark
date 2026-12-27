@@ -13,6 +13,8 @@
 //! events exist. fanotify requires `CAP_SYS_ADMIN` (run as root).
 
 use std::ffi::CString;
+// WO-334@v1: share owned watcher readers with doctor and hand their fds to the watcher.
+use std::{fs::File, os::fd::IntoRawFd};
 // WO-314: inspect the kernel path suffix before any UTF-8 replacement.
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
@@ -2058,10 +2060,6 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
         .unwrap_or(0);
     #[cfg(not(feature = "fault-injection"))]
     let events_populated_for = 0u32;
-    #[cfg(feature = "fault-injection")]
-    let no_procs_events = std::env::var_os("BULWARK_TEST_NO_PROCS_EVENTS").is_some();
-    #[cfg(not(feature = "fault-injection"))]
-    let no_procs_events = false;
 
     // Open every reaping file BEFORE fork: after fork in this multithreaded
     // supervisor only async-signal-safe syscalls may run, so the child must not
@@ -2082,33 +2080,17 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
         }
     };
     let freeze_fd = open_cgroup_writer(&scope.freeze_path());
-    let procs_fd = if no_procs_events {
-        -1
-    } else {
-        unsafe {
-            libc::open(
-                scope.procs_path().as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
-        }
-    };
-    let events_fd = if no_procs_events {
-        -1
-    } else {
-        open_cgroup_reader(&scope.events_path())
-    };
 
     // The watcher can only prove the tree is dead by reading cgroup.procs (to
     // sweep pids) and cgroup.events (to confirm `populated 0`). If either cannot
     // be opened, a dead gate could never confirm a reaped tree — refuse rather
     // than run with that hole (`--hardened` is the Landlock-only path and never
     // reaches this gate).
-    if procs_fd < 0 || events_fd < 0 {
+    // WO-334@v1: use the same two read-only opens in the preflight and the watcher.
+    let Ok((procs, events)) = open_watcher_scope_readers(scope) else {
         unsafe {
             libc::close(kill_fd);
             libc::close(freeze_fd);
-            libc::close(procs_fd);
-            libc::close(events_fd);
         }
         return Err(anyhow!(
             "this host cannot reap the supervised tree: the cgroup exposes no readable \
@@ -2116,7 +2098,9 @@ fn spawn_watcher(scope: Option<&crate::cgroup::CgroupScope>) -> Result<Option<Wa
              Use --hardened (its Landlock floor survives gate death) or a cgroup-v2 host \
              that exposes both files"
         ));
-    }
+    };
+    // WO-334@v1: retain the existing raw descriptor lifetime across fork.
+    let (procs_fd, events_fd) = (procs.into_raw_fd(), events.into_raw_fd());
 
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -2242,15 +2226,24 @@ fn open_cgroup_writer(path: &Path) -> RawFd {
     unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) }
 }
 
-/// Open a cgroup status file for reading (best-effort: -1 when absent).
+/// Open the two read-only, close-on-exec files the watcher must be able to read.
 // WO-155@v1: open status fds before the watcher forks.
-fn open_cgroup_reader(path: &Path) -> RawFd {
-    use std::os::unix::ffi::OsStrExt;
-    let c = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return -1,
-    };
-    unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) }
+// WO-334@v1: let doctor use the watcher's read access checks without starting it.
+pub fn open_watcher_scope_readers(scope: &crate::cgroup::CgroupScope) -> Result<(File, File)> {
+    // WO-334@v1: make the existing unreadable-files fault apply to both callers.
+    #[cfg(feature = "fault-injection")]
+    if std::env::var_os("BULWARK_TEST_NO_PROCS_EVENTS").is_some() {
+        bail!("cannot open cgroup.procs and cgroup.events for reading");
+    }
+    // WO-334@v1: open the membership list used to sweep remaining processes.
+    let procs = File::open(Path::new(std::ffi::OsStr::from_bytes(
+        scope.procs_path().to_bytes(),
+    )))
+    .context("cannot open cgroup.procs for reading")?;
+    // WO-334@v1: open the status file used to confirm that the scope is empty.
+    let events =
+        File::open(scope.events_path()).context("cannot open cgroup.events for reading")?;
+    Ok((procs, events))
 }
 
 /// How long the crash watcher sleeps between reap attempts while it has not yet

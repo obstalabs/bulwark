@@ -7,7 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+
 - <!-- WO-340@v2: identify the gate download source without exposing credentials. --> The static gate download notice shows the source host or indicates a local file and omits any URL credentials.
+- <!-- WO-334@v1: catch two more default enforcement startup failures. --> On Linux, `bulwark doctor` now checks for readable `cgroup.procs` and `cgroup.events` and verifies the gate's OOM protection, which can require `CAP_SYS_RESOURCE`.
 
 - <!-- WO-339@v2: refuse an incompatible test login and bound each root suite. --> The root test runner (`scripts/run-root-suites.sh`) now refuses a `BULWARK_TEST_USER` other than the login the suites use, and ends any suite that runs past its time limit, killing everything that suite started. Before, another login passed the runner's own check and the suites then waited forever at a sudo password prompt. <!-- WO-339@v2: keep suite shared memory alive and contain engine installs. --> The runner temporarily enables linger when logind is available, refuses a preinstalled engine, and discards each suite's private engine install on exit.
 

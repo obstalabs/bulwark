@@ -5937,6 +5937,7 @@ fn run_doctor_checks() -> Vec<DoctorCheck> {
 
 // WO-164@v2: Linux enforcement needs the OS and root or CAP_SYS_ADMIN; kernel and Landlock inform.
 // WO-173@v2: Linux-only: collect fanotify and Landlock readiness checks.
+// WO-334@v1: report whether the required kernel operations actually work.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn collect_linux_doctor_checks(out: &mut Vec<DoctorCheck>) {
     // Linux is required — the gate is fanotify/Landlock.
@@ -5952,17 +5953,21 @@ fn collect_linux_doctor_checks(out: &mut Vec<DoctorCheck>) {
         },
     });
 
-    // Root / CAP_SYS_ADMIN — required for fanotify permission events.
-    let uid = unsafe { libc::geteuid() };
+    // WO-334@v1: keep the existing check name while replacing the UID predicate.
+    #[cfg(target_os = "linux")]
+    {
+        out.push(doctor_fanotify_check());
+        out.push(doctor_cgroup_check());
+        // WO-334@v1: require the gate's OOM adjustment alongside fanotify and cgroup v2.
+        out.push(doctor_oom_check(cgroup::probe_oom_protection()));
+    }
+    // WO-334: keep the unsupported-platform check without using Linux APIs there.
+    #[cfg(not(target_os = "linux"))]
     out.push(DoctorCheck {
         name: "root-or-cap",
-        ok: uid == 0,
+        ok: false,
         required: true,
-        detail: if uid == 0 {
-            "running as root (CAP_SYS_ADMIN available)".to_string()
-        } else {
-            format!("euid={uid}, not root — fanotify needs CAP_SYS_ADMIN; run under sudo")
-        },
+        detail: "fanotify is unavailable; run on Linux".to_string(),
     });
 
     // Kernel version — advisory: report what we can read.
@@ -5990,6 +5995,159 @@ fn collect_linux_doctor_checks(out: &mut Vec<DoctorCheck>) {
             "Landlock not available — --hardened will not work (needs Linux 5.13+)".to_string()
         },
     });
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: report the actual fanotify error under the established check name.
+fn doctor_fanotify_check() -> DoctorCheck {
+    // WO-334: report the failing syscall or file setup with its kernel error.
+    let probe = open_doctor_fanotify_probe(&std::env::temp_dir()).map(drop);
+    DoctorCheck {
+        name: "root-or-cap",
+        ok: probe.is_ok(),
+        required: true,
+        detail: match probe {
+            Ok(()) => "fanotify probe passed (permission mark installed and released)".to_string(),
+            Err(error) => {
+                // WO-334: use UID only to select actionable privilege advice.
+                let uid = unsafe { libc::geteuid() };
+                // WO-334: container policies can deny fanotify even to root.
+                let hint = if uid == 0 {
+                    "For permission errors, a container may lack CAP_SYS_ADMIN or block fanotify. \
+                     Grant CAP_SYS_ADMIN and allow fanotify, or run on the Linux host."
+                } else {
+                    "For permission errors, run with sudo on a host that grants CAP_SYS_ADMIN."
+                };
+                format!("fanotify probe failed (euid={uid}): {error:#}. {hint}")
+            }
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: exercise the gate's permission API with no mark on shared files.
+fn open_doctor_fanotify_probe(temp_dir: &Path) -> Result<(std::os::fd::OwnedFd, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // WO-334: mirror FanFd::init in gate.rs, including its privileged queue flag.
+    let fd = unsafe {
+        libc::fanotify_init(
+            libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_UNLIMITED_QUEUE,
+            (libc::O_RDONLY | libc::O_LARGEFILE) as u32,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context(
+            "fanotify_init with the gate's permission flags (requires kernel fanotify permission support)",
+        );
+    }
+    // WO-334: own the group immediately so file setup failures close it too.
+    let fan = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // WO-334: create an anonymous inode that cannot be linked into the filesystem.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+        .open(temp_dir)
+        .with_context(|| {
+            format!(
+                "cannot create an anonymous probe file in {}; set TMPDIR to a writable local filesystem that supports O_TMPFILE",
+                temp_dir.display()
+            )
+        })?;
+    // WO-334: a null path targets only this inode; a filesystem mark could hold unrelated opens.
+    let rc = unsafe {
+        libc::fanotify_mark(
+            fan.as_raw_fd(),
+            libc::FAN_MARK_ADD,
+            libc::FAN_OPEN_PERM,
+            file.as_raw_fd(),
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("fanotify_mark could not add an open-permission mark; use a Linux kernel and local TMPDIR filesystem that support fanotify permission marks");
+    }
+    // WO-334: normal doctor immediately drops the group and its mark, then the inode.
+    Ok((fan, file))
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: try the same empty scope that the default gate needs for attribution.
+fn doctor_cgroup_check() -> DoctorCheck {
+    // WO-334: use the gate's creation, cleanup and reaping checks.
+    // WO-334@v1: keep the probe scope alive until the watcher's required files are opened.
+    let scope = cgroup::CgroupScope::create(std::process::id() as i32);
+    // WO-334@v1: preserve the creation and reaping failure details.
+    let reapable = scope.as_ref().map(cgroup::CgroupScope::can_reap);
+    // WO-334@v1: use the watcher's read-only opens on the same disposable scope.
+    let readers = scope
+        .as_ref()
+        .filter(|_| reapable == Some(true))
+        .map(gate::open_watcher_scope_readers)
+        .transpose();
+    // WO-334@v1: keep the scope required while selecting advice by effective UID.
+    DoctorCheck {
+        name: "cgroup-v2",
+        // WO-334@v1: fail when the watcher could not read scope membership or status.
+        ok: reapable == Some(true) && readers.is_ok(),
+        required: true,
+        // WO-334@v1: tell the operator which control file could not be opened.
+        detail: match readers {
+            Ok(_) => doctor_cgroup_detail(unsafe { libc::geteuid() }, reapable),
+            Err(err) => doctor_cgroup_readers_failure(&err),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: explain how to make the required cgroup control files readable.
+fn doctor_cgroup_readers_failure(err: &anyhow::Error) -> String {
+    format!(
+        "Cgroup v2 watcher cannot verify tree cleanup: {err:#}. Use a cgroup v2 hierarchy \
+         that exposes readable cgroup.procs and cgroup.events, or use --hardened for \
+         per-process Landlock enforcement. Default run refuses to start."
+    )
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: report how OOM protection was checked and how to remedy a failure.
+fn doctor_oom_check(probe: anyhow::Result<&'static str>) -> DoctorCheck {
+    // WO-334@v1: expose the OOM result as a required check with the existing JSON fields.
+    DoctorCheck {
+        name: "oom-protection",
+        ok: probe.is_ok(),
+        required: true,
+        detail: match probe {
+            Ok(method) => format!("/proc/self/oom_score_adj: {method}"),
+            Err(err) => format!(
+                "OOM protection probe for /proc/self/oom_score_adj failed: {err:#}. \
+                 Run with CAP_SYS_RESOURCE and writable /proc/self/oom_score_adj, or use \
+                 --hardened for per-process Landlock enforcement. Default run refuses to start."
+            ),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+// WO-334@v1: choose cgroup failure advice by effective UID without changing the gate probe.
+fn doctor_cgroup_detail(uid: libc::uid_t, reapable: Option<bool>) -> String {
+    // WO-334@v1: preserve the distinct causes exposed by the scope API.
+    let (failure, root_hint) = match reapable {
+        // WO-334@v1: report the readable watcher files along with the existing scope probe.
+        Some(true) => return "cgroup v2 scope can be created and reaped, and cgroup.procs and cgroup.events can be opened; run attributes processes by cgroup membership".to_string(),
+        Some(false) => ("Cgroup v2 has neither cgroup.kill nor cgroup.freeze", "Use a newer Linux kernel."),
+        None => ("Cannot create a scope under /sys/fs/cgroup", "Use a writable cgroup v2 hierarchy (containers may have a read-only mount)."),
+    };
+    // WO-334@v1: lead with sudo for unprivileged failures and reserve host advice for root.
+    let hint = if uid == 0 {
+        root_hint
+    } else {
+        "Run with sudo."
+    };
+    format!("{hint} {failure}; default run refuses to start. Use --hardened for per-process Landlock enforcement.")
 }
 
 // WO-164@v2: report the Linux kernel version as an informational doctor check.
@@ -7783,6 +7941,114 @@ sudo /usr/local/bin/bulwark run --hardened --allow '/var/log/**' -- 'claude'\n\
             assert!(checks.iter().any(|c| c.name == "kernel" && !c.required));
             assert!(checks.iter().any(|c| c.name == "landlock" && !c.required));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    // WO-334@v1: non-root creation and reaping failures must put sudo before other advice.
+    fn doctor_cgroup_failure_without_root_points_to_sudo_first() {
+        for result in [None, Some(false)] {
+            // WO-334@v1: exercise an unprivileged UID independently of the test runner's UID.
+            let detail = doctor_cgroup_detail(1000, result);
+            assert!(detail.starts_with("Run with sudo."), "{detail}");
+            assert!(!detail.contains("container"), "{detail}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    // WO-334@v1: explain which kernel controls are missing when a root scope cannot be reaped.
+    fn doctor_cgroup_not_reapable_explains_kernel_requirement() {
+        // WO-334@v1: synthesize a created scope without kill or freeze support.
+        let detail = doctor_cgroup_detail(0, Some(false));
+        assert!(
+            detail.contains("neither cgroup.kill nor cgroup.freeze"),
+            "{detail}"
+        );
+        assert!(detail.contains("default run refuses to start"), "{detail}");
+        assert!(detail.contains("newer Linux kernel"), "{detail}");
+        assert!(detail.contains("--hardened"), "{detail}");
+        assert!(!detail.contains("sudo"), "{detail}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    // WO-334@v1: report the precise watcher open failure and the two required files.
+    fn doctor_cgroup_unreadable_files_explain_watcher_requirement() {
+        // WO-334@v1: exercise each file's independent open failure.
+        for file in ["cgroup.procs", "cgroup.events"] {
+            // WO-334@v1: simulate a kernel error while opening either control file.
+            let cause = anyhow::anyhow!("cannot open {file} for reading: Permission denied");
+            // WO-334@v1: verify the operator sees both the failed file and the remedy.
+            let detail = doctor_cgroup_readers_failure(&cause);
+            assert!(detail.contains(&format!("cannot open {file}")), "{detail}");
+            assert!(detail.contains("Permission denied"), "{detail}");
+            assert!(detail.contains("readable cgroup.procs and cgroup.events"));
+            assert!(detail.contains("--hardened"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    // WO-334@v1: require OOM failures to identify the control, capability, and remedy.
+    fn doctor_oom_failure_explains_capability_requirement() {
+        // WO-334@v1: verify the live write failure reports the operation and its cause.
+        let check = doctor_oom_check(Err(anyhow::anyhow!(
+            "write the gate adjustment: Permission denied"
+        )));
+        assert!(check.required);
+        assert!(!check.ok);
+        assert!(check.detail.contains("/proc/self/oom_score_adj"));
+        assert!(check
+            .detail
+            .contains("write the gate adjustment: Permission denied"));
+        assert!(check.detail.contains("Run with CAP_SYS_RESOURCE"));
+        assert!(check.detail.contains("--hardened"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root with fanotify"]
+    // WO-334@v1: require another process's read to complete while the permission mark is active.
+    fn doctor_active_mark_does_not_hold_parallel_open() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        assert_eq!(unsafe { libc::geteuid() }, 0, "requires root");
+        // WO-334: place the probe and the unrelated reader's file on the same filesystem.
+        let scratch = test_scratch_dir("doctor-mark");
+        // WO-334: give the parallel reader a real file to open while the mark is held.
+        let neighbor = scratch.join("neighbor");
+        std::fs::write(&neighbor, b"neighbor contents\n").unwrap();
+        // WO-334: start the reader before opening the fanotify group so it cannot inherit the fd.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read -r ready && exec /bin/cat \"$1\"", "reader"])
+            .arg(neighbor)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // WO-334: hold the reader at its stdin until the permission mark is active.
+        let mut start = child.stdin.take().unwrap();
+        // WO-334: deliberately retain the live mark until after the reader's deadline.
+        let probe = open_doctor_fanotify_probe(&scratch).unwrap();
+        // WO-334: observe completion before releasing the mark.
+        let (send, recv) = std::sync::mpsc::channel();
+        // WO-334: wait off the test thread so it can always close the mark on timeout.
+        let reader = std::thread::spawn(move || send.send(child.wait_with_output()).unwrap());
+        start.write_all(b"ready\n").unwrap();
+        // WO-334: keep a regression from leaving the reader waiting after the assertion.
+        let result = recv.recv_timeout(Duration::from_secs(5));
+        drop(probe);
+        reader.join().unwrap();
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+        std::fs::remove_dir_all(&scratch).unwrap();
+        // WO-334: an open stalled by the probe fails here even if it resumes on close.
+        let output = result
+            .expect("neighbor open stalled while probe mark was active")
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"neighbor contents\n");
     }
 
     // WO-27@v1: prove named launch profiles resolve their command and policy.

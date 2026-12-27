@@ -27,6 +27,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+// WO-334@v1: distinguish failures to read, lower, or restore the probe's OOM adjustment.
+use anyhow::Context;
+
 /// The unified cgroup-v2 mount. On a v2 or hybrid host the unified hierarchy is
 /// mounted here; a pure-v1 host has only per-controller mounts and no
 /// `cgroup.procs` at this root, which is how we detect "no v2".
@@ -290,7 +293,8 @@ impl Drop for CgroupScope {
 // WO-187@v1: keep the score adjustment active when cgroup memory is unavailable.
 fn configure_oom_protection_at(scope_dir: &Path, score_path: &Path) -> io::Result<Option<String>> {
     let mut score = fs::OpenOptions::new().write(true).open(score_path)?;
-    score.write_all(format!("{GATE_OOM_SCORE_ADJ}\n").as_bytes())?;
+    // WO-334@v1: share the gate's exact adjustment write with doctor.
+    write_gate_oom_score(&mut score)?;
     let group_path = scope_dir.join(MEMORY_OOM_GROUP);
     let group_result = fs::OpenOptions::new()
         .write(true)
@@ -303,6 +307,63 @@ fn configure_oom_protection_at(scope_dir: &Path, score_path: &Path) -> io::Resul
             group_path.display()
         ))),
     }
+}
+
+// WO-334@v1: exercise the same write in preflight and enforcement.
+fn write_gate_oom_score(score: &mut fs::File) -> io::Result<()> {
+    score.write_all(format!("{GATE_OOM_SCORE_ADJ}\n").as_bytes())
+}
+
+// WO-334@v1: test only doctor's own adjustment, leaving the probe scope's OOM settings alone.
+pub fn probe_oom_protection() -> anyhow::Result<&'static str> {
+    // WO-334@v1: save the adjustment and confirm it can be parsed before making any change.
+    let previous: i32 = fs::read_to_string(PROC_SELF_OOM_SCORE_ADJ)
+        .context("read the current adjustment")?
+        .trim()
+        .parse()
+        .context("parse the current adjustment")?;
+    // WO-334@v1: verify write access even when the current score calls for a capability check.
+    let mut score = fs::OpenOptions::new()
+        .write(true)
+        .open(PROC_SELF_OOM_SCORE_ADJ)
+        .context("open the adjustment for writing")?;
+    if previous < GATE_OOM_SCORE_ADJ {
+        // WO-334@v1: restoring a lower score can require privilege after writing the gate value.
+        check_oom_capability()
+            .context("checked effective CAP_SYS_RESOURCE without changing the adjustment")?;
+        return Ok("checked effective CAP_SYS_RESOURCE without changing the adjustment");
+    }
+    // WO-334@v1: have a separate write handle at offset zero ready before lowering the score.
+    let mut restore = fs::OpenOptions::new()
+        .write(true)
+        .open(PROC_SELF_OOM_SCORE_ADJ)
+        .context("open the adjustment for restoration")?;
+    write_gate_oom_score(&mut score).context("write the gate adjustment")?;
+    // WO-334@v1: restore the previous score, which is at least as high as the gate's.
+    restore
+        .write_all(format!("{previous}\n").as_bytes())
+        .context("restore the previous adjustment")?;
+    Ok("wrote the gate adjustment and restored the previous value")
+}
+
+// WO-334@v1: use the effective capability only when restoring a lower score may be prohibited.
+fn check_oom_capability() -> anyhow::Result<()> {
+    // WO-334@v1: Linux assigns CAP_SYS_RESOURCE bit 24 in CapEff.
+    const CAP_SYS_RESOURCE: u64 = 1 << 24;
+    // WO-334@v1: read the effective mask of the process that would write the adjustment.
+    let status = fs::read_to_string("/proc/self/status").context("read /proc/self/status")?;
+    // WO-334@v1: treat an unavailable capability mask as a failed check.
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .context("missing CapEff in /proc/self/status")?;
+    // WO-334@v1: require the specific bit that permits lowering the adjustment.
+    let effective = u64::from_str_radix(effective.trim(), 16).context("parse CapEff")?;
+    anyhow::ensure!(
+        effective & CAP_SYS_RESOURCE != 0,
+        "CAP_SYS_RESOURCE is missing"
+    );
+    Ok(())
 }
 
 /// Undo the gate's inherited OOM preference in the forked agent before exec.
