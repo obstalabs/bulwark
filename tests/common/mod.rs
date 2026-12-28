@@ -25,11 +25,16 @@ pub fn isolated_integrity_test(name: &str) -> bool {
 
         // WO-328@v2: select exactly one scenario in the child harness.
         let (_, test) = name.split_once("::").expect("qualified test name");
+        // WO-350@v1: mount cgroup2 on a fresh path, then release the staging mount and directory after binding it.
         // WO-328@v2: set up the namespace's cgroup view and unmarked workspace before re-entry.
         const SETUP: &str = r#"
-mount -t cgroup2 none /sys/fs/cgroup
-test "$(stat -c %i /sys/fs/cgroup)" = "$INTEGRITY_CGROUP_INODE"
 mount -t tmpfs -o size=16m tmpfs /dev/shm
+mkdir /dev/shm/cgroup
+mount -t cgroup2 none /dev/shm/cgroup
+mount --bind /dev/shm/cgroup /sys/fs/cgroup
+umount /dev/shm/cgroup
+rmdir /dev/shm/cgroup
+test "$(stat -c %i /sys/fs/cgroup)" = "$INTEGRITY_CGROUP_INODE"
 exec "$@"
 "#;
         // WO-328@v2: put the namespace init and all gates, workers and watchers in one cgroup tree.
