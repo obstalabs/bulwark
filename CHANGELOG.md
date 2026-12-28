@@ -6,22 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-28
+
 ### Security
 
-- <!-- WO-348@v1: start only a gate that this connection has staged or checked. --> `bulwark ssh --hardened` on the memfd and shm rungs now places the gate in a new private directory in the same connection that starts it, and the preflight uses and removes a directory of its own. On the scp and dist rungs, with and without `--hardened`, the gate starts only if it is still a regular file of the login user in a private directory of that user; otherwise the launch says what it found, starts nothing and leaves a directory that is not its own in place. On the dist rung the unpacked files belong to the login user, also when that is root.
+- <!-- WO-348@v1: start only a gate that this connection has staged or checked. --> `bulwark ssh` now checks that the directories it prepared on the remote host are still its own before it starts the gate or writes anything with `sudo` there. With `--hardened`, the default delivery sends and starts the gate in one connection. Upgrade if other people have an account on the remote host, above all if you use `--hardened`, the hivebus options, or `--deploy scp` or `--deploy dist`.
 
 ### Fixed
 
-- <!-- WO-341@v1: keep object baselines across runs on other paths. --> Running Bulwark on other protected files no longer makes it forget an earlier one, so a replaced file is still reported the next time you protect it. Up to 65536 paths are remembered; new paths beyond that are left out, and each start says how many. `bulwark reset` now clears the list, even when no taint is set.
-- <!-- WO-340@v2: identify the gate download source without exposing credentials. --> The static gate download notice shows the source host or indicates a local file and omits any URL credentials.
-- <!-- WO-334@v1: catch two more default enforcement startup failures. --> On Linux, `bulwark doctor` now checks for readable `cgroup.procs` and `cgroup.events` and verifies the gate's OOM protection, which can require `CAP_SYS_RESOURCE`.
+- <!-- WO-328@v2: track each live run separately. --> Bulwark runs that share one host no longer report each other as tampered with. Before, a run that started while another was still going was marked tainted until `bulwark reset`. A taint that an earlier version recorded this way stays until one last `bulwark reset`.
+- <!-- WO-328@v2: reload shared state at shutdown. --> A run that ends no longer erases a taint that another run recorded in the meantime. Next to `state.toml` there is now a lock file and a folder with one record per live run; both are private to their owner.
+- <!-- WO-341@v1: keep object baselines across runs on other paths. --> Running Bulwark on other protected files no longer makes it forget an earlier one, so a file replaced between two runs is reported. Up to 65536 paths are remembered; beyond that, new paths are left out and each start says how many. `bulwark reset` now clears the list, with or without a taint.
+- <!-- WO-334@v1: report whether the Linux gate can start. --> On Linux, `bulwark doctor` now tests what a run needs from the host: fanotify, cgroup v2 and the right to protect itself from the memory killer. Before, it only checked for root and could say a host can enforce where the gate cannot start, for example in a container with reduced rights. It does not check your arguments, your policy or each protected file system.
+- <!-- WO-340@v2: identify the gate download source without exposing credentials. --> The notice before a gate download names the right host for unusual addresses too, and never shows a user name or password from the address.
 
-- <!-- WO-339@v2: refuse an incompatible test login and bound each root suite. --> The root test runner (`scripts/run-root-suites.sh`) now refuses a `BULWARK_TEST_USER` other than the login the suites use, and ends any suite that runs past its time limit, killing everything that suite started. Before, another login passed the runner's own check and the suites then waited forever at a sudo password prompt. <!-- WO-339@v2: keep suite shared memory alive and contain engine installs. --> The runner temporarily enables linger when logind is available, refuses a preinstalled engine, and discards each suite's private engine install on exit.
-- <!-- WO-334@v1: report whether the Linux gate can start. --> On Linux, `bulwark doctor` now tests fanotify permissions and cgroup v2 support, so root in a restricted container no longer gets a false pass.
-- <!-- WO-328@v2: anyone who can read these files can lock them. --> An integrity lock file that group or others can access stops the launch, and a run record they can access taints it; remove the file or set mode 0600.
-- <!-- WO-328@v2: track each live run separately. --> Healthy runs sharing an integrity state file no longer trigger false taint warnings.
-- <!-- WO-328@v2: reload shared state at shutdown. --> A run finishing no longer erases a taint recorded by another run.
-- <!-- WO-346@v2: use the matching changelog section when publishing a release. --> GitHub release notes now include the changes listed for that version in the changelog.
+### Changed
+
+- <!-- WO-339@v2: refuse an incompatible test login and bound each root suite. --> `scripts/run-root-suites.sh` now refuses a `BULWARK_TEST_USER` other than the login the suites use, and ends a suite that runs past its time limit. Before, such a run waited forever at a password prompt.
+- <!-- WO-346@v2: use the matching changelog section when publishing a release. --> The GitHub release page now shows this changelog section.
 
 ## [0.13.1] - 2026-12-27
 
